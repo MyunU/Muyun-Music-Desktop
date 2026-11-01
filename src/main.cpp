@@ -4867,9 +4867,10 @@ int main(int argc, char *argv[])
         // 在 C++ 里先 sendEsc 就会把"退窗口全屏"那一步吃掉。
         if (mainWin) QMetaObject::invokeMethod(mainWin, "runEscLadder");
     });
-    // 原生缩放（WS_THICKFRAME + WM_NCHITTEST）与 Qt frameless 协作会抖动，改用 QML 手动缩放，
-    // 故不再 attach（FramelessWindow 因 m_window 为空而惰性）。
-    // frameless->attach(mainWin);
+    // 原生缩放（WS_THICKFRAME + WM_NCHITTEST）与 Qt frameless 协作会抖动，改用 QML 手动
+    // 缩放（ResizeHandle + applyWindowGeometry）。WS_THICKFRAME 也绝不能再补：DWM 会按标准
+    // 可缩放窗画一圈 1px 描边（黑/白框根因，见 Backdrop）。故 FramelessWindow 不 attach，
+    // 只用 bindMaxWindow/setNativeMaximized/minimizeWindow 这几条原生路径。
 #ifdef Q_OS_WIN
     if (mainWin) {
         HWND hwnd = reinterpret_cast<HWND>(mainWin->winId());

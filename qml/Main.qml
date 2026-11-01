@@ -271,7 +271,11 @@ Window {
                 iconSize: 15
                 Layout.preferredWidth: 36
                 Layout.preferredHeight: 28
-                onClicked: root.showMinimized()
+                // 根因修复（2026-11-01）：showMinimized() 走 SW_MINIMIZE（不激活），任务栏
+                // 恢复时"先激活仍在图标位置的窗口再还原"，DWM 把系统标题栏烤进表面，左上角
+                // 留"暮云音乐"白框。改走 FramelessWindow::minimizeWindow（SW_SHOWMINIMIZED，
+                // 最小化并激活），恢复按正常顺序，白框不再产生。
+                onClicked: frameless.minimizeWindow()
             }
             IconButton {
                 name: root.maximized ? "window-restore" : "window-max"   // 已最大化时给"还原"图标，别让人以为按错了

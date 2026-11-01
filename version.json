@@ -1,8 +1,8 @@
 {
   "_comment": "更新提示用的版本清单。发布版：改 version/notes 与下面两个 url，并把同版本号的安装包传到 Releases。版本号规则：修 bug 末位 +1、加功能中间 +1、项目大改动首位 +1。",
-  "version": "1.4.0",
-  "pubDate": "2026-10-31",
-  "notes": "1.4.0 更新\n· 新增 Windows 11 毛玻璃（亚克力）主窗口外观：窗口半透明并跟随系统模糊，支持深色/浅色主题，浮岛式圆角布局\n· 设置新增「窗口外观」页：主程序窗口与设置界面可分别开启毛玻璃并调节不透明度\n· 便携版与安装包体积进一步缩小",
-  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v1.4.0",
-  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v1.4.0/MuyunMusic-1.4.0.exe"
+  "version": "1.4.1",
+  "pubDate": "2026-11-01",
+  "notes": "1.4.1 更新\n· 修复系统托盘右键菜单缺少「上一首/下一首」的问题\n· 修复最小化后从任务栏恢复时，窗口左上角出现系统标题栏的问题\n· 修复在某些设备上运行时，点击非主程序时顶部标题栏偶发显示为其他颜色的问题",
+  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v1.4.1",
+  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v1.4.1/MuyunMusic-1.4.1.exe"
 }

@@ -20,26 +20,6 @@ FramelessWindow::FramelessWindow(QObject *parent) : QObject(parent)
 
 FramelessWindow::~FramelessWindow() = default;
 
-void FramelessWindow::attach(QWindow *window)
-{
-#ifdef Q_OS_WIN
-    m_window = window;
-    if (!m_window) return;
-    HWND hwnd = reinterpret_cast<HWND>(m_window->winId());
-    if (!hwnd) return;
-    // 只补 WS_THICKFRAME（原生缩放所需）+ 系统菜单/最小最大化框；
-    // **不加 WS_CAPTION**：frameless 窗带 WS_CAPTION 时，原生缩放过程中 DWM 会去动画那个
-    // 隐形标题栏，导致拖边缩放严重抖动。缩放靠 WS_THICKFRAME + 我们的 WM_NCHITTEST 足够。
-    LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
-    SetWindowLongPtr(hwnd, GWL_STYLE,
-                     style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-#else
-    Q_UNUSED(window)
-#endif
-}
-
 void FramelessWindow::bindMaxWindow(QWindow *window)
 {
     m_maxWindow = window;
@@ -115,6 +95,22 @@ bool FramelessWindow::isNativeMaximized() const
 #endif
 }
 
+void FramelessWindow::minimizeWindow()
+{
+#ifdef Q_OS_WIN
+    // 根因修复（2026-11-01）：必须用 SW_SHOWMINIMIZED（最小化并激活），不能用 SW_MINIMIZE。
+    // Qt showMinimized() 走 SW_MINIMIZE（不激活）→ 任务栏恢复时"先激活仍在图标位置的窗口
+    // 再还原几何"，DWM 把系统标题栏烤进表面，恢复后左上角留"暮云音乐"白框。激活最小化
+    // 让窗口在最小化期间保持激活，恢复走正常"还原→激活"顺序，白框不产生。
+    if (!m_maxWindow) return;
+    HWND hwnd = reinterpret_cast<HWND>(m_maxWindow->winId());
+    if (!hwnd) return;
+    ShowWindow(hwnd, SW_SHOWMINIMIZED);
+#else
+    if (m_maxWindow) m_maxWindow->showMinimized();
+#endif
+}
+
 QPointF FramelessWindow::globalCursorLogical() const
 {
 #ifdef Q_OS_WIN
@@ -163,10 +159,9 @@ bool FramelessWindow::nativeEventFilter(const QByteArray &eventType, void *messa
     if (!hwnd || m->hwnd != hwnd) return false;
 
     // ---- 非客户区归零：无边框但保留系统行为；最大化时按边框宽度内缩（修顶部缺一行）----
-    // 这条 attach 路径（会补 WS_THICKFRAME）仍不处理 WM_GETMINMAXINFO —— 实测会让 Qt 把窗口
-    // 误判为已 Maximized 态（启动即 vis=Maximized），最大化按钮首点走 showNormal()（"无效"）。
-    // 方案②的原生最大化对齐是另一条路径：上面只改"最大化态窗口矩形"的 WM_WINDOWPOSCHANGING
-    // 分支，不动任何状态位，两者互不影响。
+    // ⚠ GUI 不 attach（m_window 保持 null），这段只在个别非玻璃/诊断场景可被触发；玻璃态的
+    //   非客户区归零由 Backdrop 的 WM_NCCALCSIZE 负责（那里才是权威算法）。这里保留的是
+    //   无边框窗最大化的传统内缩兜底，与方案②的原生最大化对齐（WM_WINDOWPOSCHANGING）互补。
     if (m->message == WM_NCCALCSIZE && m->wParam == TRUE && result) {
         // 玻璃（DWM 亚克力）接管时让路：那边把普通态算成"窗口矩形"、最大化态算成"工作区"，
         // 是亚克力唯一正确的算法。这里若抢先按"缩进一圈边框"算（最大化），屏幕四边会留

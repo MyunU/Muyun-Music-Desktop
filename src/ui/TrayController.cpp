@@ -13,15 +13,29 @@ TrayController::TrayController(PlayerController *player, QObject *parent)
 {
     m_menu = new QMenu();
 
+    // 上一首 / 下一首：托盘右键菜单缺失这两个按钮（用户 2026-10-31 报）。
+    // 顺序与播放条一致：上一首 · 播放/暂停 · 下一首。连接统一在 m_player 守卫里做。
+    QAction *prevAct = m_menu->addAction(QStringLiteral("上一首"));
+    QAction *nextAct = nullptr;
+
     // 播放/暂停：文案随播放状态实时同步
     m_playAct = m_menu->addAction(QStringLiteral("播放"));
-    updatePlayActionText();
     if (m_player) {
+        connect(prevAct, &QAction::triggered, m_player, &PlayerController::previous);
         connect(m_player, &PlayerController::isPlayingChanged,
                 this, &TrayController::updatePlayActionText);
         connect(m_playAct, &QAction::triggered,
                 m_player, &PlayerController::togglePlay);
+        nextAct = m_menu->addAction(QStringLiteral("下一首"));
+        connect(nextAct, &QAction::triggered, m_player, &PlayerController::next);
+    } else {
+        // 没有播放器（防御）：按钮灰掉，别让用户点了没反应
+        prevAct->setEnabled(false);
+        m_playAct->setEnabled(false);
     }
+    updatePlayActionText();
+
+    m_menu->addSeparator();
 
     QAction *showAct = m_menu->addAction(QStringLiteral("显示主界面"));
     connect(showAct, &QAction::triggered, this, &TrayController::showRequested);
