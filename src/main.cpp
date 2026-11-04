@@ -582,7 +582,6 @@ static int finishSelfTest(int code)
     fflush(stdout);
     fflush(stderr);
     QElapsedTimer tAll; tAll.start();
-    Muyun::DocumentStore::instance()->flushAll();
     // ⚠ 等线程池之前必须先中止在途网络请求：首页预热/歌词解析/音源解析等任务卡在网络
     // 超时上不会自己回来，waitForDone 每次都白等满 5 秒——这就是 --test-ui"最后一条 PASS
     // 后长时间不退出"的真因（第 1、2 次 grabWindow 实测各 126/118ms，全程 5 秒全花在
@@ -590,12 +589,20 @@ static int finishSelfTest(int code)
     QElapsedTimer tWait; tWait.start();
     Muyun::HttpClient::beginShutdown();
     Muyun::HttpClient::instance()->cancelAll();
+    // 歌词专用池（PlayerController::lyricPool）先排空：它不归全局池管，漏等会卡到
+    // 静态析构。放在全局池 waitForDone 之前——歌词 worker 内部不再投递全局池任务，
+    // 无交叉等待，不存在死锁。
+    Muyun::PlayerController::drainLyricPool();
     const bool poolDone = QThreadPool::globalInstance()->waitForDone(5000);
     printf("[selftest-exit] code=%d waitForDone=%s(%lldms, 剩活跃线程=%d) 合计=%lldms\n",
            code, poolDone ? "完成" : "超时(有任务卡住)",
            static_cast<long long>(tWait.elapsed()),
            QThreadPool::globalInstance()->activeThreadCount(),
            static_cast<long long>(tAll.elapsed()));
+    // ⚠ 必须先等全局线程池（上面的 waitForDone）：LibraryController::saveAsync 等
+    //   后台任务可能仍在构造 user 文档，**然后**再 flushAllSync 落盘，否则最后几次
+    //   写盘会被漏掉（自检/退出丢收藏）。
+    Muyun::DocumentStore::instance()->flushAllSync();
     fflush(stdout);
     std::_Exit(code);   // 跳过静态析构（QtConcurrent/平台插件 teardown 偶发挂起）
     return code;   // 不可达
@@ -770,6 +777,256 @@ static int runLxSourceSelfTest(const QString &url)
 
     QFile::remove(savePath);
     return (loaded && fail == 0) ? 0 : 3;
+}
+
+/// LX worker 自检：
+///  ① 异步加载协议脚本并收到完成信号；② 并发查询不串线；
+///  ③ 更新提醒回调必须回主线程；④ 卸载后引擎清空；⑤ 栈上 MusicSdk 析构真实执行。
+/// 用法：MuyunMusic.exe --test-lxworker
+static int runLxWorkerSelfTest()
+{
+    printf("=== LX worker 自检 ===\n");
+    int fail = 0;
+    const QString protoPath = QDir::tempPath()
+        + QStringLiteral("/muyun-lxworker-proto-%1.js").arg(QDateTime::currentMSecsSinceEpoch());
+    const QString alertPath = QDir::tempPath()
+        + QStringLiteral("/muyun-lxworker-alert-%1.js").arg(QDateTime::currentMSecsSinceEpoch());
+    const QString badPath = QDir::tempPath()
+        + QStringLiteral("/muyun-lxworker-bad-%1.js").arg(QDateTime::currentMSecsSinceEpoch());
+
+    const QString alertScript = QStringLiteral(
+        "/**\n"
+        " * @name 暮云 LX worker 更新提醒\n"
+        " * @version 1.0.0\n"
+        " */\n"
+        "lx.on(lx.EVENT_NAMES.request, function () {\n"
+        "  return new Promise(function (resolve) { resolve(''); });\n"
+        "});\n"
+        "lx.send(lx.EVENT_NAMES.inited, {\n"
+        "  sources: { tx: { name: 'worker', type: 'music',\n"
+        "                     actions: ['musicUrl'], qualitys: ['320k'] } }\n"
+        "});\n"
+        "setTimeout(function () {\n"
+        "  lx.send(lx.EVENT_NAMES.updateAlert,\n"
+        "          { log: 'test', updateUrl: 'https://example.com/update' });\n"
+        "}, 50);\n");
+
+    bool ok = false;
+    {
+        QFile pf(protoPath);
+        ok = pf.open(QIODevice::WriteOnly);
+        if (ok) { pf.write(Muyun::LxTest::kProtocolCheckScript); pf.close(); }
+    }
+    if (!ok) { printf("[FAIL] 无法写出协议脚本\n"); return 2; }
+    {
+        QFile af(alertPath);
+        ok = af.open(QIODevice::WriteOnly);
+        if (ok) { af.write(alertScript.toUtf8()); af.close(); }
+    }
+    if (!ok) { printf("[FAIL] 无法写出更新提醒脚本\n"); QFile::remove(protoPath); return 2; }
+    {
+        QFile bf(badPath);
+        ok = bf.open(QIODevice::WriteOnly);
+        if (ok) { bf.write("not a lx script"); bf.close(); }
+    }
+    if (!ok) { printf("[FAIL] 无法写出坏脚本\n"); QFile::remove(protoPath); QFile::remove(alertPath); return 2; }
+
+    {
+        Muyun::MusicSdk sdk;   // 栈上：函数返回前真实析构 worker
+        const QThread *mainThread = QCoreApplication::instance()->thread();
+
+        // ① 坏脚本：异步失败必须回到调用线程，且不影响后续加载
+        {
+            quint64 badId = 0;
+            bool badDone = false, badFailed = false;
+            QEventLoop loop;
+            QObject::connect(&sdk, &Muyun::MusicSdk::lxScriptLoadFinished, &sdk,
+                [&](quint64 id, bool lOk, const QString &) {
+                    if (id != badId) return;
+                    badDone = true;
+                    badFailed = !lOk;
+                    loop.quit();
+                });
+            badId = sdk.loadLxScriptAsync(badPath);
+            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+            loop.exec();
+            printf("[%s] 坏脚本异步失败（完成=%d 失败=%d）\n",
+                   (badDone && badFailed) ? "PASS" : "FAIL", int(badDone), int(badFailed));
+            if (!badDone || !badFailed) ++fail;
+        }
+
+        // ② 有效协议脚本异步加载 + 回调线程
+        {
+            quint64 loadId = 0;
+            bool loadDone = false, loadOk = false;
+            QEventLoop loop;
+            QObject::connect(&sdk, &Muyun::MusicSdk::lxScriptLoadFinished, &sdk,
+                [&](quint64 id, bool lOk, const QString &err) {
+                    if (id != loadId) return;
+                    loadDone = true;
+                    loadOk = lOk;
+                    printf("     加载结果：%s\n", qPrintable(lOk ? "ok" : err));
+                    loop.quit();
+                });
+            loadId = sdk.loadLxScriptAsync(protoPath);
+            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+            loop.exec();
+            printf("[%s] 异步加载并收到完成（%s）\n",
+                   (loadDone && loadOk) ? "PASS" : "FAIL", loadDone ? "done" : "timeout");
+            if (!loadDone || !loadOk) ++fail;
+            printf("[%s] hasLxScript / lxScriptName（%s）\n",
+                   (sdk.hasLxScript() && !sdk.lxScriptName().isEmpty()) ? "PASS" : "FAIL",
+                   qPrintable(sdk.lxScriptName()));
+            if (!sdk.hasLxScript() || sdk.lxScriptName().isEmpty()) ++fail;
+
+            // ③ 并发查询：两个线程同时读引擎，必须都正常（QuickJS 只在 worker 线程碰）
+            QFuture<bool> f1 = QtConcurrent::run([&sdk]() { return sdk.hasLxScript(); });
+            QFuture<QString> f2 = QtConcurrent::run([&sdk]() { return sdk.lxScriptName(); });
+            const bool q1 = f1.result();
+            const bool q2 = !f2.result().isEmpty();
+            printf("[%s] 并发查询（%d/%d）\n", (q1 && q2) ? "PASS" : "FAIL", int(q1), int(q2));
+            if (!q1 || !q2) ++fail;
+        }
+
+        // ④ 更新提醒回调：脚本 setTimeout 后 send(updateAlert)，回调必须回到主线程
+        {
+            bool alertSeen = false, alertThreadOk = false;
+            sdk.setUpdateAlertCallback([&](const QVariantMap &info) {
+                if (info.value(QStringLiteral("log")).toString() != QStringLiteral("test")) return;
+                alertSeen = true;
+                alertThreadOk = (QThread::currentThread() == mainThread);
+            });
+            quint64 alertId = 0;
+            bool alertDone = false;
+            QEventLoop loop;
+            QObject::connect(&sdk, &Muyun::MusicSdk::lxScriptLoadFinished, &sdk,
+                [&](quint64 id, bool, const QString &) {
+                    if (id != alertId) return;
+                    alertDone = true;
+                    loop.quit();
+                });
+            alertId = sdk.loadLxScriptAsync(alertPath);
+            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+            loop.exec();
+            QEventLoop cbLoop;
+            QTimer::singleShot(300, &cbLoop, &QEventLoop::quit);
+            cbLoop.exec();
+            printf("[%s] 更新提醒回调（完成=%d 收到=%d 主线程=%d）\n",
+                   (alertDone && alertSeen && alertThreadOk) ? "PASS" : "FAIL",
+                   int(alertDone), int(alertSeen), int(alertThreadOk));
+            if (!alertDone || !alertSeen || !alertThreadOk) ++fail;
+        }
+
+        // ⑤ 异步卸载：完成后引擎应清空
+        {
+            quint64 unloadId = 0;
+            bool unloadDone = false, unloadOk = false;
+            QEventLoop loop;
+            QObject::connect(&sdk, &Muyun::MusicSdk::lxScriptLoadFinished, &sdk,
+                [&](quint64 id, bool lOk, const QString &) {
+                    if (id != unloadId) return;
+                    unloadDone = true;
+                    unloadOk = lOk;
+                    loop.quit();
+                });
+            unloadId = sdk.loadLxScriptAsync(QString());
+            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+            loop.exec();
+            printf("[%s] 异步卸载（完成=%d 成功=%d 引擎空=%d）\n",
+                   (unloadDone && unloadOk && !sdk.hasLxScript()) ? "PASS" : "FAIL",
+                   int(unloadDone), int(unloadOk), int(!sdk.hasLxScript()));
+            if (!unloadDone || !unloadOk || sdk.hasLxScript()) ++fail;
+        }
+        // 函数作用域结束：sdk 析构在 worker 线程内 shutdown+delete，干净退出
+    }
+
+    QFile::remove(protoPath);
+    QFile::remove(alertPath);
+    QFile::remove(badPath);
+    printf("LX worker 自检结束（%d 项失败）\n", fail);
+    return fail == 0 ? 0 : 1;
+}
+
+/// LX 切换并发自检：复现「取源 worker 持读锁调 musicUrl（脚本 HTTP）+ 主线程切音源」。
+/// 修复前：脚本 HTTP 在 LX worker 线程用局部 QNAM + QEventLoop 泵，会嵌套处理 worker 队列里
+/// 主线程投递的 loadScript → 重入 LxScriptEngine m_mutex → 切源完成信号 20s 不来（死锁）。
+/// 修复后：HTTP 走 HttpClient 专用网络线程，worker 阻塞等待但不泵自身队列 → 无嵌套投递。
+/// 用法：MuyunMusic.exe --test-lx-switch  （需本机 ~/.muyun 真实音源脚本；仅本机复现用）
+static int runLxSwitchSelfTest()
+{
+    printf("=== LX 切换并发自检 ===\n");
+    const QString scriptA = QStringLiteral(
+        "C:/Users/wini/.muyun/lx-sources/3c1c3648-e3a3-4ed4-a10e-8192114f495c.js");
+    const QString scriptB = QStringLiteral(
+        "C:/Users/wini/.muyun/lx-sources/aef1b13b-6264-4e5d-9389-89b8e5636820.js");
+    if (!QFile::exists(scriptA) || !QFile::exists(scriptB)) {
+        printf("[SKIP] 缺少本机真实音源脚本（仅本机复现用）\n");
+        return 0;
+    }
+    {
+        Muyun::MusicSdk sdk;
+        // 加载脚本 A（念心，kw 音源会发 HTTP）
+        {
+            bool done=false, ok=false; quint64 id=0; QEventLoop loop;
+            QObject::connect(&sdk, &Muyun::MusicSdk::lxScriptLoadFinished, &sdk,
+                [&](quint64 rid, bool lOk, const QString &){
+                    if (rid==id){ done=true; ok=lOk; loop.quit(); } });
+            id = sdk.loadLxScriptAsync(scriptA);
+            QTimer::singleShot(20000,&loop,&QEventLoop::quit); loop.exec();
+            printf("[%s] 脚本A加载 done=%d ok=%d\n", (done&&ok)?"PASS":"FAIL", int(done), int(ok));
+            if (!done||!ok) { printf("结束（脚本A加载失败）\n"); return 1; }
+        }
+        Muyun::Song song;
+        song.name=QStringLiteral("诀别书"); song.platform=Muyun::Platform::Kuwo; song.hasLx=true;
+        song.lx.source=QStringLiteral("kw"); song.lx.songmid=QStringLiteral("472920868");
+        song.lx.albumId=QStringLiteral("68813016"); song.lx.albumName=QStringLiteral("诀别书");
+        song.lx.img=QStringLiteral("https://img1.kuwo.cn/star/albumcover/120/s4s46/82/3934819288.jpg");
+        song.lx.interval=QStringLiteral("03:32");
+
+        std::atomic<bool> t1Done{false}, t1Url{false};
+        QFuture<void> fut = QtConcurrent::run([&](){
+            const QString url = sdk.resolveUrlAtQuality(song, Muyun::AudioQuality::K320);
+            t1Url = !url.isEmpty(); t1Done = true;
+        });
+        QThread::msleep(150);   // 让 T1 进入脚本 HTTP 等待（嵌套投递窗口）
+        // ⚠ 回归：SettingsController 的 onLxScriptLoadFinished 曾在这里同步调
+        //   lxUpdateAlert()（BlockingQueuedConnection 等 LX worker 忙完取源）→ 主线程卡住。
+        //   requestLxUpdateAlert 必须**立即返回**（结果异步回来），否则连续切源会卡顿。
+        bool alertDone = false;
+        QElapsedTimer at; at.start();
+        sdk.requestLxUpdateAlert([&](const QVariantMap &) { alertDone = true; });
+        const qint64 alertCallMs = at.elapsed();
+        printf("[%s] requestLxUpdateAlert 返回耗时=%lldms（应≤100ms，不阻塞主线程）\n",
+               alertCallMs <= 100 ? "PASS" : "FAIL", (long long)alertCallMs);
+        if (alertCallMs > 100) {
+            printf("主线程被 LX worker 阻塞 → 立即退出（不析构 worker，避免二次 hang）\n");
+            fflush(stdout);
+            ::_exit(3);
+        }
+        // 主线程切音源 B：死锁时完成信号 20s 内不来
+        bool bDone=false, bOk=false;
+        {
+            quint64 id=0; QEventLoop loop;
+            QObject::connect(&sdk, &Muyun::MusicSdk::lxScriptLoadFinished, &sdk,
+                [&](quint64 rid, bool lOk, const QString &){
+                    if (rid==id){ bDone=true; bOk=lOk; loop.quit(); } });
+            id = sdk.loadLxScriptAsync(scriptB);
+            QTimer::singleShot(20000,&loop,&QEventLoop::quit); loop.exec();
+        }
+        int waited=0; while(!t1Done && waited<20000){ QThread::msleep(50); waited+=50; }
+        const bool t1Ok = t1Done && waited<20000;
+        printf("[%s] T1取源返回=%d url非空=%d | 切源B完成=%d ok=%d\n",
+               (t1Ok && bDone && bOk)?"PASS":"FAIL",
+               int(t1Ok), int(t1Url), int(bDone), int(bOk));
+        if (!t1Ok || !bDone || !bOk) {
+            printf("检测到死锁/超时 → 立即退出（不析构 worker，避免二次 hang）\n");
+            fflush(stdout);
+            ::_exit(2);   // 死锁时跳过 sdk 析构（worker 卡死），进程立即终止
+        }
+        if (t1Done) fut.waitForFinished();   // 无死锁：干净收尾
+    }
+    printf("LX 切换并发自检结束（无死锁）\n");
+    return 0;
 }
 
 /// 下载端到端自检：加载 LX 脚本 → 搜索 → 加入下载队列 → 跑事件循环直到完成/失败
@@ -1968,6 +2225,16 @@ int main(int argc, char *argv[])
 #endif // MUYUN_SELFTES
 
 #ifdef MUYUN_SELFTES
+    if (args.contains(QStringLiteral("--test-lxworker")))
+        return finishSelfTest(runLxWorkerSelfTest());
+#endif // MUYUN_SELFTES
+
+#ifdef MUYUN_SELFTES
+    if (args.contains(QStringLiteral("--test-lx-switch")))
+        return runLxSwitchSelfTest();   // 死锁时内部 _exit(2)；无死锁返回 0
+#endif // MUYUN_SELFTES
+
+#ifdef MUYUN_SELFTES
     if (args.contains(QStringLiteral("--test-dsp")))
         return finishSelfTest(runDspSelfTest());
     if (args.contains(QStringLiteral("--test-dsp-real")))
@@ -3030,6 +3297,119 @@ int main(int argc, char *argv[])
 #undef CK
         printf("[%s] 音效真实出声自检结束\n", all ? "PASS" : "FAIL");
         return finishSelfTest(all ? 0 : 4);
+    }
+#endif // MUYUN_SELFTES
+
+    // 音效 seek 延迟诊断：测量 seek() 后「实际听感位置（帧基准 - 声卡在途量）」多久才追上目标。
+    // 用户报"拖进度条不是实时跳，在原时长继续播一会才跳"——若 sink 内部缓冲
+    // 在 stop()/start() 重启后没被清空，旧音频会续播到缓冲排空才换到新落点。现在重建全新
+    // QAudioSink（空缓冲）+ kSinkBufferMs=60ms + 25ms 去抖，位置和音频都以数十毫秒级跟随。
+    // 用法：MuyunMusic.exe --test-fx-seek [音频文件]  （缺省自动取播放缓存里最新的音频）
+    //   ⚠ 必须 MUYUN_STORE_ROOT 隔离（会写音效设置）
+#ifdef MUYUN_SELFTES
+    if (args.contains(QStringLiteral("--test-fx-seek"))) {
+        if (qEnvironmentVariableIsEmpty("MUYUN_STORE_ROOT")) {
+            printf("[FAIL] 请先设 MUYUN_STORE_ROOT=<临时目录> 再跑（本自检会写音效设置）\n");
+            return finishSelfTest(4);
+        }
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        printf("=== 音效 seek 延迟自检 ===\n");
+
+        QString src;
+        {
+            const int si = args.indexOf(QStringLiteral("--test-fx-seek"));
+            if (si + 1 < args.size() && QFileInfo::exists(args.at(si + 1))
+                && !args.at(si + 1).startsWith(QStringLiteral("--")))
+                src = args.at(si + 1);
+        }
+        if (src.isEmpty()) {
+            QDir d(QDir::tempPath() + QStringLiteral("/muyun-audio"));
+            const auto files = d.entryInfoList(QDir::Files, QDir::Time);
+            for (const QFileInfo &fi : files) {
+                if (fi.size() < 300000) continue;
+                src = fi.absoluteFilePath();
+                break;
+            }
+        }
+        if (src.isEmpty()) { printf("[SKIP] 无可用音频素材\n"); return finishSelfTest(0); }
+        printf("[INFO] 素材=%s\n", qPrintable(src));
+
+        auto *eng = new Muyun::PlayerEngine(qApp);
+        eng->effects()->setEqEnabled(true);
+        if (!qEnvironmentVariableIsSet("MUYUN_NO_REVERB")) eng->effects()->setReverbEnabled(true);
+
+        auto waitState = [&](Muyun::PlayerEngine::State s, int timeoutMs) {
+            const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+            while (eng->state() != s && QDateTime::currentMSecsSinceEpoch() - t0 < timeoutMs)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            return eng->state() == s;
+        };
+
+        eng->playFile(src);
+        if (!waitState(Muyun::PlayerEngine::State::Playing, 8000)) {
+            printf("[FAIL] 未进入 Playing（state=%d）\n", int(eng->state()));
+            eng->stop(); delete eng;
+            return finishSelfTest(4);
+        }
+        printf("[INFO] 音效管线=%d 后端=%s 时长=%lldms\n",
+               int(eng->usingEffectPipeline()), qPrintable(eng->effectBackend()),
+               (long long)eng->duration());
+        {
+            const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+            while (QDateTime::currentMSecsSinceEpoch() - t0 < 2500)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        }
+        const qint64 dur = eng->duration();
+        const qint64 target = qMin(dur * 2 / 3, eng->position() + 30000);
+        printf("[INFO] 当前位置=%lldms 目标=%lldms\n",
+               (long long)eng->position(), (long long)target);
+
+        if (!qEnvironmentVariableIsSet("MUYUN_NO_SEEK")) eng->seek(target);
+        const qint64 firstPos = eng->position();
+        qint64 reachMs = -1;
+        qint64 last = firstPos;
+        QElapsedTimer et; et.start();
+        while (et.elapsed() < 3000) {
+            const qint64 p = eng->position();
+            if (p != last) {
+                printf("[T] +%lldms pos=%lldms\n", (long long)et.elapsed(), (long long)p);
+                last = p;
+            }
+            if (reachMs < 0 && p >= target - 300) reachMs = et.elapsed();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        }
+        printf("[INFO] seek() 返回后立即 pos=%lldms（目标=%lldms）\n",
+               (long long)firstPos, (long long)target);
+        printf("[INFO] 首次到达目标±300ms 耗时=%lldms\n", (long long)reachMs);
+        // 连续拖动：30 次快速 seek（模拟用户拖动进度条），只允许重建 sink 的轻微开销，
+        // 且最后位置必须准确落在目标（不能因为反复重建 sink 漂移/错位）。
+        const qint64 dur2 = eng->duration();
+        const qint64 dragStart = qMax<qint64>(0, eng->position());
+        qint64 dragCostMs = 0;
+        qint64 lastTarget = 0;
+        if (!qEnvironmentVariableIsSet("MUYUN_NO_SEEK")) {
+            for (int i = 0; i < 30; ++i) {
+                lastTarget = qMin(dur2 - 1000, dragStart + (i + 1) * 1000);
+                const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+                eng->seek(lastTarget);
+                dragCostMs += QDateTime::currentMSecsSinceEpoch() - t0;
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+            }
+        }
+        const qint64 dragFinalPos = eng->position();
+        printf("[INFO] 30 次连续 seek 总主线程耗时=%lldms（平均 %.2fms/次）\n",
+               (long long)dragCostMs, double(dragCostMs) / 30.0);
+        printf("[INFO] 拖动后落点=%lldms（目标=%lldms）\n",
+               (long long)dragFinalPos, (long long)lastTarget);
+        const bool dragOk = qAbs(dragFinalPos - lastTarget) <= 800;
+        const bool pass = reachMs >= 0 && reachMs <= 400 && dragOk && dragCostMs <= 1500;
+        printf("[%s] seek 跳转延迟 %lldms（应≤400ms）\n", pass ? "PASS" : "FAIL",
+               (long long)reachMs);
+        printf("[%s] 30 次连续 seek 稳定（落点偏差 %lldms，总耗时 %lldms）\n",
+               dragOk ? "PASS" : "FAIL", (long long)qAbs(dragFinalPos - lastTarget),
+               (long long)dragCostMs);
+        eng->stop(); delete eng;
+        return finishSelfTest(pass ? 0 : 4);
     }
 #endif // MUYUN_SELFTES
 
@@ -7904,6 +8284,8 @@ int main(int argc, char *argv[])
     //    无限 waitForDone 会卡死程序。10s 足够正常任务收尾，超时强退防止用户"未响应"。
     Muyun::HttpClient::beginShutdown();
     Muyun::HttpClient::instance()->cancelAll();
+    // 歌词专用池先排空（不归全局池管，见 finishSelfTest 同名说明）
+    Muyun::PlayerController::drainLyricPool();
     if (player) player->stop();   // 停解码线程/声卡，避免其回调在销毁期访问已析构对象
     // 等待后台任务（音源解析/首页加载）结束，避免退出时的线程警告
     // 10s 超时：超时后强退，防止卡在"正在退出"状态
@@ -7912,6 +8294,7 @@ int main(int argc, char *argv[])
         // 超时强退：有 worker 卡死，直接退出避免"未响应"
         std::_Exit(ret);
     }
-    store->flushAll();
+    // 等后台写线程排空再返回：saveAsync/flush 只投递任务，不等会丢最后几次写盘。
+    store->flushAllSync();
     return ret;
 }

@@ -11,9 +11,11 @@
 #include <cstdint>
 #include <functional>
 
+class QThread;
+
 namespace Muyun {
 
-class LxScriptEngine;
+class LxScriptWorker;
 
 /**
  * @brief 取源任务取消令牌
@@ -164,18 +166,47 @@ public:
      * @return 是否加载成功
      */
     bool loadLxScript(const QString &scriptPath, QString *error = nullptr);
+    /// 异步加载/卸载脚本（加载结果经 lxScriptLoadFinished 回主线程，不阻塞调用方）
+    quint64 loadLxScriptAsync(const QString &scriptPath);
+    /// 异步用临时引擎验证脚本（不替换当前活跃引擎，结果经 lxScriptValidationFinished 回主线程）
+    quint64 validateLxScriptAsync(const QString &scriptPath);
     bool hasLxScript() const;
     /// 当前脚本名（未加载返回空）
     QString lxScriptName() const;
     /// 脚本上报的更新推送信息（send('updateAlert')），无更新返回空 Map
     QVariantMap lxUpdateAlert() const;
+    /// 异步读取脚本更新推送信息：不阻塞主线程（LX worker 可能正忙在取源请求上），
+    /// 结果经回调在主线程投递。回调可能携带过期脚本的结果，调用方应自行校验。
+    void requestLxUpdateAlert(std::function<void(const QVariantMap &)> cb);
     /// 注册更新提醒回调（转发到 LxScriptEngine，脚本异步 send 时触发）
     void setUpdateAlertCallback(std::function<void(const QVariantMap &)> cb);
+
+signals:
+    /// 异步加载/卸载完成。requestId 用于调用方丢弃过期结果。
+    void lxScriptLoadFinished(quint64 requestId, bool ok, const QString &error);
+    /// 异步临时引擎验证完成。requestId 用于调用方匹配导入请求。
+    void lxScriptValidationFinished(quint64 requestId, bool ok, const QString &error);
 
 private:
     void registerSources();
     /// 注册一个音源实现（所有权归 MusicSdk）
     void registerSource(MusicSource *source);
+
+    // QuickJS 线程亲和性：以下 *Locked 方法要求调用方已持有 m_lxEngineLock，
+    // 且只负责把操作投递到 LX worker；引擎本身永远不会离开 worker 线程。
+    bool lxEngineInitedLocked() const;
+    QStringList lxDeclaredQualitysLocked(const QString &source) const;
+    QString lxMusicUrlLocked(const QString &source, const QVariantMap &musicInfo,
+                             const QString &quality, QString *error = nullptr) const;
+    QString lxLyricLocked(const QString &source, const QVariantMap &musicInfo,
+                          QString *error = nullptr) const;
+    QString lxPicLocked(const QString &source, const QVariantMap &musicInfo,
+                        QString *error = nullptr) const;
+    bool lxLoadScriptLocked(const QString &scriptPath, QString *error = nullptr);
+    QVariantMap lxScriptInfoLocked() const;
+    QVariantMap lxUpdateAlertLocked() const;
+    void lxSetUpdateAlertCallbackLocked(std::function<void(const QVariantMap &)> cb);
+
     static QString filterStr(const QString &s);
     static QString sortSingers(const QString &singer);
     static double parseInterval(const QString &interval);
@@ -188,12 +219,14 @@ private:
 
     QHash<QString, MusicSource *> m_sources;
     QStringList m_platformOrder;
-    LxScriptEngine *m_lxEngine = nullptr;
-    /// 保护 m_lxEngine 指针本身：取源（resolveUrl/lyric/cover）持**读锁**，
-    /// loadLxScript 换实例（delete+new）持**写锁**。否则"后台异步切音源正在换引擎"与
-    /// "另一 worker 正拿旧引擎跑 musicUrl"并发 → use-after-free。
-    /// 注意：QuickJS 内部的 m_mutex 只串行化"同一实例的调用"，不保护实例被替换，故必须再加这一层。
+    LxScriptWorker *m_lxWorker = nullptr;
+    QThread *m_lxThread = nullptr;
+    /// 保护 LX worker/线程生命周期：取源和查询持**读锁**，加载/卸载脚本与析构持**写锁**。
+    /// QuickJS 实例只在 m_lxThread 内创建、调用和销毁；投递统一走 BlockingQueuedConnection，
+    /// 从而保证线程亲和性，而不只是靠锁把并发调用串起来。
     mutable QReadWriteLock m_lxEngineLock;
+    /// 异步请求 ID 分配（m_lxEngineLock 保护）
+    quint64 m_lxNextRequestId = 0;
     mutable QHash<QString, qint64> m_failedAt;   ///< key → 最近失败时刻（worker 多线程读）
     mutable QMutex m_failMutex;
 };

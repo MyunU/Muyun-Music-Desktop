@@ -49,8 +49,7 @@ PlayerEngine::PlayerEngine(QObject *parent) : QObject(parent)
         if (m_player->playbackState() != QMediaPlayer::PlayingState) { m_nudgeTimer.stop(); return; }
         if (++m_nudgeCount > 4) { m_nudgeTimer.stop(); return; }
         // 补 seek 激活解码；设备切换恢复未跳成时以目标位置为锚（否则会被拉回 0）
-        const qint64 target = (m_resumeAfterSwitch && m_resumedPosition > 0)
-                                  ? m_resumedPosition : 0;
+        const qint64 target = m_pendingSeekMs > 0 ? m_pendingSeekMs : 0;
         m_player->setPosition(target);
     });
 
@@ -361,7 +360,7 @@ QMediaPlayer *PlayerEngine::ensurePlayer()
                 if (m_suppressStateChange) return;   // seek 期间忽略状态闪变
                 if (s == QMediaPlayer::PlayingState) {
                     // 设备切换恢复：媒体加载就绪后跳到切设备前的位置（未就绪时挂起等状态信号）
-                    tryApplyResumeSeek();
+                    tryApplyPendingSeek();
                     m_playing = true;
                     m_loading = false;
                     m_positionTimer.start();
@@ -388,7 +387,7 @@ QMediaPlayer *PlayerEngine::ensurePlayer()
                 } else if (s == QMediaPlayer::LoadedMedia || s == QMediaPlayer::BufferedMedia) {
                     m_loading = false;
                     // 媒体就绪，此时 setPosition 才真正生效 → 尝试跳回切设备前的位置
-                    tryApplyResumeSeek();
+                    tryApplyPendingSeek();
                     // 稳健起播：setSource 后立即 play() 偶发不生效（尤其本地文件），
                     // 加载完成再补一次 play()，修复"点了卡在 0:00、拖进度条才播"
                     if (m_wantPlay) m_player->play();
@@ -424,8 +423,7 @@ void PlayerEngine::startPlayback(const QString &localPath)
         return;
     }
     m_currentLocalPath = localPath;
-    m_resumeAfterSwitch = false;   // 新曲目不得继承设备切换的挂起跳转
-    m_resumedPosition = -1;
+    m_pendingSeekMs = -1;   // 新曲目不得继承旧 seek 目标
     m_effectFailedPath.clear();    // 新曲目重新评估音效管线
 
     // 音效管线：只在"任一音效开启 + 音源是 MP3"时启用，其余一律 QMediaPlayer。
@@ -509,10 +507,7 @@ void PlayerEngine::startViaPlayer(const QString &localPath, qint64 fromMs, bool 
     m_stallTicks = 0;
     m_lastWatchPos = -1;
     m_player->setSource(QUrl::fromLocalFile(localPath));
-    if (fromMs > 0) {              // 复用"媒体就绪后择机跳回"机制（未就绪时 setPosition 会被吞）
-        m_resumeAfterSwitch = true;
-        m_resumedPosition = fromMs;
-    }
+    if (fromMs > 0) m_pendingSeekMs = fromMs;   // 媒体就绪后统一落点
     if (autoplay) {
         emit playbackStateChanged(static_cast<int>(State::Loading));
         m_player->play();
@@ -598,8 +593,7 @@ void PlayerEngine::stop()
     m_watchArmed = false;
     m_nudgeCount = 0;
     m_wantPlay = false;
-    m_resumeAfterSwitch = false;   // 主动停止后不得再"跳回"旧位置
-    m_resumedPosition = -1;
+    m_pendingSeekMs = -1;   // 主动停止后不得再"跳回"旧位置
     m_effectPending = false;
     if (m_effect) m_effect->stop();     // 不论是否在音效路径都要停（在途装载会被 m_useEffect 判废弃）
     m_useEffect = false;
@@ -649,37 +643,40 @@ void PlayerEngine::seek(qint64 ms)
         m_effect->seek(ms);
         return;
     }
-    if (!m_player) return;
+    if (!m_player) {
+        m_pendingSeekMs = ms;   // 播放器还没创建：保留目标，起播后统一应用
+        return;
+    }
 
+    // 正在播放：媒体已在解码，直接 stop→setPosition→play 冲刷缓冲即可实时跳转。
+    // ⚠ 不要因 mediaStatus 挂起——在线歌曲播放中会周期报 LoadingMedia（缓冲中），
+    //   若按"未就绪挂起"处理，拖动会延迟到下次 Loaded/Buffered 才跳（用户"拖完等一会才跳"）。
     if (m_player->playbackState() == QMediaPlayer::PlayingState) {
-        // 重建 QAudioOutput 冲刷旧音频缓冲（类似 EffectPlayer 重启 sink），再 setPosition + play
+        // 拖进度条时不再销毁重建 QAudioOutput（高频重建会让连续拖动卡顿），
+        // 用 stop→setPosition→play 冲刷解码缓冲即可。
         m_suppressStateChange = true;
         m_positionTimer.stop();
-
         m_player->stop();
-
-        // 重建 output 丢弃内部旧缓冲数据
-        if (m_output) {
-            const QAudioDevice dev = m_output->device();
-            delete m_output;
-            m_output = new QAudioOutput(dev, this);
-            m_output->setVolume(m_muted ? 0.0 : m_volume);
-            m_player->setAudioOutput(m_output);
-        }
-
         m_player->setPosition(ms);
         m_player->play();
-
         m_positionTimer.start();
         m_suppressStateChange = false;
         m_playing = true;
         m_loading = false;
-        emit positionChanged(ms);
-    } else {
-        // 暂停/停止时：只需设置位置（无音频缓冲需冲刷，无延迟）
-        m_player->setPosition(ms);
-        emit positionChanged(ms);
+        emit positionChanged(ms);   // ⚠ 必须立即告知 UI，否则进度条不实时跳（拖动延迟回归）
+        m_pendingSeekMs = -1;
+        return;
     }
+
+    // 暂停/停止：媒体未就绪时 setPosition 会被 FFmpeg 后端静默丢弃，先挂起，等就绪信号再应用。
+    const QMediaPlayer::MediaStatus st = m_player->mediaStatus();
+    if (st != QMediaPlayer::LoadedMedia && st != QMediaPlayer::BufferedMedia) {
+        m_pendingSeekMs = ms;
+        return;
+    }
+    m_player->setPosition(ms);
+    emit positionChanged(ms);
+    m_pendingSeekMs = -1;
 }
 
 void PlayerEngine::setVolume(qreal volume)
@@ -794,15 +791,14 @@ void PlayerEngine::onAudioOutputsChanged()
     onDefaultDeviceChanged(cur);
 }
 
-void PlayerEngine::tryApplyResumeSeek()
+void PlayerEngine::tryApplyPendingSeek()
 {
-    if (!m_player || !m_resumeAfterSwitch || m_resumedPosition <= 0) return;
+    if (!m_player || m_pendingSeekMs < 0) return;
     // setPosition 只在媒体加载就绪后才生效（未加载时会被 FFmpeg 后端静默丢弃）
     const QMediaPlayer::MediaStatus st = m_player->mediaStatus();
     if (st != QMediaPlayer::LoadedMedia && st != QMediaPlayer::BufferedMedia) return;
-    m_player->setPosition(m_resumedPosition);
-    m_resumeAfterSwitch = false;
-    m_resumedPosition = -1;
+    m_player->setPosition(m_pendingSeekMs);
+    m_pendingSeekMs = -1;
 }
 
 void PlayerEngine::onDefaultDeviceChanged(const QAudioDevice &device)
@@ -844,10 +840,7 @@ void PlayerEngine::onDefaultDeviceChanged(const QAudioDevice &device)
     // 3. 恢复媒体源 + 挂起"跳回原位"（在 setSource 之前置标志；
     //    实际 setPosition 由 LoadedMedia/BufferedMedia/PlayingState 信号择机执行）
     if (!source.isEmpty()) {
-        if (pos > 0) {
-            m_resumeAfterSwitch = true;
-            m_resumedPosition = pos;
-        }
+        if (pos > 0) m_pendingSeekMs = pos;
         m_player->setSource(source);
         if (wasPlaying) {
             m_wantPlay = true;     // 与 startPlayback 一致：LoadedMedia 时补 play()

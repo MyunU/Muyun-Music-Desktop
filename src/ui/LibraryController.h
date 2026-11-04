@@ -127,6 +127,10 @@ signals:
 private:
     void load();
     void save();
+    /// 后台串行保存：主线程拿快照，序列化 + writeAll 在 QtConcurrent 后台跑。
+    /// 连点收藏/改歌单时最多一个任务在跑，其余合并为一次"再存"（拿最新快照），
+    /// 避免主线程 O(n) 序列化卡顿（用户反馈"点收藏一瞬间卡"）。
+    void saveAsync();
     /// 自增版本号并发出收藏变化通知
     void bumpFavorites();
 
@@ -136,6 +140,8 @@ private:
     QVector<Song> m_recent;
     QVector<Playlist> m_playlists;
     int m_favoritesVersion = 0;
+    bool m_saveRunning = false;    ///< 后台保存任务正在执行（主线程读写）
+    bool m_savePending = false;    ///< 保存期间又有变更，任务完成后补存一次
 };
 
 } // namespace Muyun

@@ -70,30 +70,34 @@ signals:
 private:
     void applyToWindow();          ///< 按 m_enabled 实际改 HWND
     void resetWindowStyles();      ///< 还原 WS_POPUP / 去掉 backdrop
-    void reassertBackdrop();       ///< 窗口移动后重发 DWM 属性，逼 DWM 重合成模糊层
+    /// 窗口移动/样式污染后先 DWMSBT_NONE 再 Acrylic，逼 DWM 丢弃旧采样并重合成模糊层。
+    void reassertBackdrop();
     /// 剥 WS_CAPTION/WS_THICKFRAME 并让 DWM 重算非客户区。light=true 用于自愈定时器
     /// （样式不脏时不重画整框，避免 4s 内十几次全量重绘闪屏；标题栏带 WS_CAPTION 时
     /// 走脏路径，照样完整清掉）。
     void stripStandardFrame(bool light = false);
-    void normalizeAfterRestore();  ///< 最小化→恢复后把窗口拉回正确几何并重算框/亚克力
-    /// 恢复稳定后强制 DWM 重算一次非客户区（兜底）。根因（2026-11-01 实测）：无激活最小化
-    /// （SW_MINIMIZE）→ 恢复时 shell 先激活仍在图标位置的窗口再还原几何，DWM 把系统标题栏
-    /// 烤进窗口表面（左上角"暮云音乐"白框），普通重绘/重挂亚克力清不掉，只有重算一次
-    /// 非客户区（SWP_FRAMECHANGED）才丢得掉（对 SW_RESTORE 恢复路径有效；任务栏 SC_RESTORE
-    /// 路径烤得更深，那条已由 FramelessWindow::minimizeWindow 用 SW_SHOWMINIMIZED 从根上防住）。
-    /// 必须等恢复**完全稳定后**再做：过渡期内 DWM 还在动画/重排，0/80/250/600ms 的多拍会被
-    /// 后续重排覆盖、白框回潮。
-    void forceFrameRecalc();
-    /// 恢复稳定后强制 DWM 重建窗口表面（真实几何 nudge +1px 再回）。
-    ///
-    /// 根因（2026-11-01 实测锁定）：最小化→任务栏恢复的过渡中，DWM 会把系统标题栏
-    /// （图标+标题+最小化/最大化/关闭）**持久合成进窗口扩展帧表面**，之后无论怎么剥
-    /// WS_CAPTION、设 NCRENDERING=DISABLED、SWP_FRAMECHANGED、重挂亚克力、hide/show，
-    /// 都清不掉——因为这些都不触发 DWM 重新分配窗口表面。只有一次**真实几何变化**
-    /// （SetWindowPos 尺寸 +1px 再回）才强制 DWM 重建整个窗口表面，把烤进去的标题栏位图
-    /// 丢掉。这里在恢复完全稳定后（1200/2000/3200ms）补几发，兜住不同机器上 DWM 晚画的
-    /// 波次。nudge 期间用 m_restoreGuard 保护，防止把 +1 尺寸污染进 m_normalRect。
+    void normalizeAfterRestore();  ///< 最小化→恢复后把异常放大的窗口拉回正确几何
+    /// 非几何刷新 DWM 表面：压回无标题栏状态，要求 DWM 重算非客户区并整框重绘。
+    /// 不改变窗口位置、尺寸或最大化状态，避免 QML 跟随 +1px nudge 产生尺寸抖动。
     void forceSurfaceRebuild();
+    /// 恢复/激活切换时 shell 会把 DWM 非客户区渲染策略（NCRENDERING）重置回默认
+    /// ENABLED，DWM 就按"标准窗"重画系统标题栏/描边。这里把非客户区压回玻璃态：
+    /// NCRENDERING=DISABLED + BORDER_COLOR=NONE + 剥 WS_CAPTION/WS_THICKFRAME。
+    /// 轻量：干净时只两次 DwmSetWindowAttribute + 一次 GetWindowLongPtr，不重画整框。
+    /// 供 forceSurfaceRebuild（确保重合成用"无标题栏"状态）与
+    /// WM_NCACTIVATE 放行后（防 DefWindowProc 激活处理把 NCRENDERING 重置回来）调用。
+    void cleanNonClientFrame();
+    /// 窗口是否已离开最小化/任务栏恢复的图标坐标，可安全交给 DWM 做激活合成。
+    /// IsIconic 会早于真实几何还原变成 false，因此还必须检查窗口矩形与恢复护栏。
+    bool hasSafeDwmGeometry() const;
+    /// 在安全几何上同步执行一次 WM_NCACTIVATE 默认处理，随后压回玻璃非客户区。
+    /// 返回 DefWindowProcW 的结果；不经过 nativeEventFilter，避免递归。
+    qintptr applyNcActivateDefault(bool active, qintptr lParam);
+    /// 补放恢复过渡期间缓存的最后一次 WM_NCACTIVATE（只在几何安全后执行）。
+    void flushDeferredNcActivate();
+    void scheduleDeferredNcActivate(int delayMs);
+    /// 首次显示稳定后主动合成一次焦点外观，避免首启必须最小化/恢复才正常着色。
+    void composeInitialFocusAppearance();
     void startHealTimer();         ///< 恢复/激活后开启一段持续"剥标准帧+压DWM属性"自愈
     /// 常驻低频样式守护：玻璃开着时每 ~500ms 复核一次样式，发现 WS_CAPTION 被系统/Qt
     /// 带回就当场剥掉并强制 DWM 整窗重合成。与"仅恢复后 4s 的 heal 定时器"互补：用户机
@@ -107,12 +111,22 @@ private:
     bool m_applied = false;        ///< 当前 HWND 上是否已生效（WM_NCCALCSIZE 归零的门闩）
     bool m_dark = true;
     QTimer *m_moveTimer = nullptr; ///< 移动结束防抖：只在拖动停稳后重合成一次
-    /// 焦点切换结束防抖：失焦/回焦后延迟重挂一次亚克力，逼 DWM 按新焦点状态重新采样。
-    /// 根因（2026-11-01 用户报 51/52）：DWM 的 Acrylic backdrop 在失焦/回焦切换时有时
-    /// 不重新采样，顶栏整条停在旧底色（失焦变其它色）或回焦后渐变不恢复。与"拖完顶框
-    /// 颜色切不回去"同族，只是触发是焦点切换不是拖动；reassertBackdrop 原本只挂在
-    /// WM_MOVE/WM_EXITSIZEMOVE 上，没接 WM_ACTIVATE/WM_NCACTIVATE，故未覆盖。
-    QTimer *m_focusTimer = nullptr;
+    /// 最小化→恢复后的焦点表面单发清理。观察窗内焦点事件只重启这一发，
+    /// 到点执行一次非几何 forceSurfaceRebuild；最小化时停表。
+    QTimer *m_focusSurfaceTimer = nullptr;
+    /// 恢复后焦点表面观察窗的截止时间（epoch ms，0 表示未启用）。独立于 5s 亚克力
+    /// 重挂护栏，覆盖任务管理器关闭等更晚才到来的激活；观察窗内只做非几何表面刷新。
+    qint64 m_restoreSurfaceWatchUntilMs = 0;
+    /// 任务栏恢复过渡中窗口可能仍在图标坐标但 IsIconic 已为 false。此时同步放行
+    /// WM_NCACTIVATE 会让 DWM 在错误坐标合成系统标题栏，因此缓存最后一次真实
+    /// 激活状态，等几何安全后用 DefWindowProcW 同步补放一次。
+    QTimer *m_deferredNcTimer = nullptr;
+    bool m_deferredNcValid = false;
+    bool m_deferredNcActive = false;
+    qintptr m_deferredNcLParam = 0;
+    /// 首次可见后补一次焦点合成；成功后不再重复，窗口/HWND 重绑时复位。
+    QTimer *m_initialFocusTimer = nullptr;
+    bool m_initialFocusComposed = false;
     QTimer *m_guardTimer = nullptr;///< 常驻样式守护（见 ensureStyleGuard）
     /// 窗口最近一次"正常态"的物理矩形（非最小化、非最大化时的 GetWindowRect 原始像素）。
     /// 任务栏还原时 Windows 会把旧物理尺寸当逻辑尺寸用（×DPR），把窗口放大一档（DWM 借
@@ -121,6 +135,13 @@ private:
     /// 刚收到过 SIZE_MINIMIZED（窗口最小化过）。任务栏恢复的 WM_WINDOWPOSCHANGING 只在
     /// 这个标志为真时才做"放大拉回"修正，避免把用户正常放大误判成恢复错位。
     bool m_minimizedPending = false;
+    /// 最近一次非最小化态是否为原生最大化。某些最小化命令会先清 WS_MAXIMIZE 再发
+    /// SIZE_MINIMIZED，因此不能只在最小化瞬间读样式，必须从稳定态缓存来源。
+    bool m_lastMaximized = false;
+    /// 本次最小化前是否处于原生最大化态（SIZE_MINIMIZED 时从 m_lastMaximized 复制）。
+    /// 最大化窗恢复时矩形天然大于正常矩形，不能套用窗口化恢复的 DPI 放大修正；
+    /// 否则会把系统还原的窗口强行改成窗口化，而 WS_MAXIMIZE 位仍在，QML/客户区失配。
+    bool m_minimizedFromMaximized = false;
     /// 恢复归一化进行中（多拍 SetWindowPos 期间）。这段时间不把窗口矩形写回 m_normalRect，
     /// 防止把任务栏恢复后"被放大/被弄乱"的错值记进去，下次恢复就失去基准。
     bool m_restoreGuard = false;
@@ -131,10 +152,11 @@ private:
     /// 0/80/250/600ms 多拍），DWM 会在扩展帧里把系统标题栏（图标+标题+最小化/最大化/关闭）
     /// 画出来并残留在亚克力层下面（用户截图左上角"暮云音乐"白框）。MUYUN_BD_SKIP=backdrop
     /// 实测让白框消失，而 applyToWindow 直接设 Acrylic 从不触发 → 只有"NONE→Acrylic 销毁
-    /// 重建"在恢复过渡期间是触发器。这里在恢复稳定（~5s，覆盖 heal 自愈窗口）前让
-    /// reassertBackdrop 跳过销毁重建：backdrop 保持 applyToWindow 已设好的 Acrylic，DWM
-    /// 不会经过 NONE 态去重画标题栏。拖动（WM_MOVE/EXITSIZEMOVE）不在恢复过渡内，照旧走
-    /// 完整 NONE→Acrylic 重采样，"拖完顶框颜色切不回去"的修复不受影响。
+    /// 重建"在恢复过渡期间是触发器。这里在恢复稳定（~5s，覆盖 heal 自愈窗口）前只拦
+    /// destructive=true 的销毁重建：backdrop 保持 applyToWindow 已设好的 Acrylic，DWM
+    /// 不会经过 NONE 态去重画标题栏。稳定坐标上的同值刷新不受影响，否则普通失焦/回焦
+    /// 会被 5s 护栏误伤；拖动（WM_MOVE/EXITSIZEMOVE）不在恢复过渡内，照旧走完整
+    /// NONE→Acrylic 重采样，"拖完顶框颜色切不回去"的修复不受影响。
     bool m_restoreBackdropHold = false;
     /// 恢复/激活后的持续自愈：DWM 可能在恢复动画/焦点转移的任意一拍才把系统标题栏
     /// 画进窗口帧（用户机器最小化→任务栏恢复必现，前几版固定 60~1400ms 的单拍拦不住
@@ -142,7 +164,6 @@ private:
     /// DWM 非客户区属性 + 重画整框，保证不管 DWM 哪一拍画，都会在下一拍被清掉。
     QTimer *m_healTimer = nullptr;
     int m_healTicks = 0;           ///< 剩余自愈拍数（到 0 停表）
-
     /// WM_WINDOWPOSCHANGING 里记下的"本次将要变成的窗口矩形"。
     /// **只用于诊断打印**（MUYUN_GLASS_DEBUG 里对照 propos）：非客户区计算已改成直接用
     /// 系统给的 proposed（它本身就等于本次将生效的窗口矩形），不再依赖这份快照 ——

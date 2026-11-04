@@ -64,6 +64,10 @@ private:
     /// https://music.163.com/discover/toplist?id=X 内嵌的 song-list-pre-data
     /// （旧格式：album/artists/duration），解析成 Song 列表。
     QVector<Song> fetchToplistFromWeb(const QString &id, int want);
+    /// 歌单详情网页兜底：抓 https://music.163.com/playlist?id=X 的 song-list-pre-data。
+    /// weapi /api/v3/playlist/detail 风控重试很慢（3 次×超时），网页兜底一次 ~1-2s
+    /// 且含全量曲目，是"小芸歌单打开慢"的稳定快路径（用户反馈）。
+    QVector<Song> fetchPlaylistFromWeb(const QString &id, int want);
     void mergeSessionCookies(const QStringList &setCookies) const;
     QVariantMap buildEapiHeader() const;
     QVariantMap processCookies() const;

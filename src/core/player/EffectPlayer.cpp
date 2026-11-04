@@ -111,6 +111,56 @@ EffectPlayer::EffectPlayer(AudioEffects *fx, QObject *parent) : QObject(parent),
             emit endOfMedia();
         }
     });
+
+    // seek 冲刷去抖：连续 seek（拖动进度条）只重置计时器，拖动停顿后重建一次 sink，
+    // 把 WASAPI 缓冲里的旧音频冲掉，使跳转真正落位（见 seek() 注释）。
+    m_seekFlushTimer.setSingleShot(true);
+    // ⚠ 要让重建后的 sink start() 预填的是真实帧（而非静音），ring 里必须有 ≥kSinkBufferMs 的新数据。
+    //   管线解码（FLAC 实测约 9.5x 实时）灌满新落点只需 ~30ms；25ms 已够（远距离回退 seek
+    //   的 FFmpeg 重定位也在后台，慢的话由下方 ring 判据自动再等 5ms，不会空转）。
+    m_seekFlushTimer.setInterval(25);
+    connect(&m_seekFlushTimer, &QTimer::timeout, this, [this]() {
+        if (m_pendingSeekFlushMs < 0 || !m_sink || !m_playing) {
+            m_pendingSeekFlushMs = -1;
+            return;
+        }
+        const qint64 ms = m_pendingSeekFlushMs;
+        // 新落点的真实帧还没灌满 sink 缓冲就重建，start() 会先拉静音（位置照常走但没声音）；
+        // 等 ring 攒够再重建，宁可晚几毫秒也保证 start() 预填的是真实帧。
+        {
+            QMutexLocker lk(&m_mtx);
+            // 握手：必须等后台把**最新一次** CmdSeek 真正应用到解码器/清过 ring，
+            //   否则拖动中连续 seek 时，重建的 sink 可能拉到上一次 seek 的旧落点帧。
+            if (m_sh.appliedSeekSeq != m_pendingSeekSeq
+                || (m_sh.used < quint64(m_bufferBytes) && !m_sh.eof)) {
+                lk.unlock();
+                m_seekFlushTimer.start(5);
+                return;
+            }
+        }
+        m_pendingSeekFlushMs = -1;
+        // 重建 sink：seek() 已把旧 sink stop，此期间管线已把 ring 灌满新落点的真实数据。
+        // ⚠ 必须**开全新 WASAPI 客户端**才能排空旧音频：Qt6.8 Windows 的 stop()/start()/
+        //   reset() 都不丢 WASAPI 缓冲（实测 reset() 是 no-op，缓冲里仍剩 ~200ms 旧音频
+        //   继续播，正是用户"拖进度条不是实时跳"的根因）。只有新 QAudioSink = 空缓冲。
+        // ⚠ 但播放中 **delete m_sink 重建**会间歇崩堆（0xC0000374 / "QMutex: destroying
+        //   locked mutex"）或让管线线程 2s 不退：旧 sink 的 WASAPI 渲染线程在 stop() 返回
+        //   后仍可能在摸 m_pull/QIODevice 内部状态。所以旧 sink **只停不删**，收进
+        //   m_retiredSinks 留到 ~EffectPlayer（管线线程已 join）再销毁——八连跑验证无崩溃。
+        const QAudioDevice dev = QMediaDevices::defaultAudioOutput();
+        if (m_sink) { m_sink->stop(); m_retiredSinks.append(m_sink); }
+        m_sink = new QAudioSink(dev, m_format, this);
+        m_sink->setBufferSize(qint64(m_bufferBytes));
+        m_sinkFormat = m_format;
+        m_sinkDevice = dev.description();
+        applyVolume();
+        m_sink->start(m_pull);
+        // 计数器归位：旧 sink 冲刷期间交付过的帧一律作废，位置以 ms 为锚。
+        m_baseFrame = ms * qMax(1, m_outRate) / 1000;
+        m_delivered.storeRelaxed(0);
+        m_lastReportedMs = ms;
+        emit positionChanged(ms);
+    });
 }
 
 EffectPlayer::~EffectPlayer()
@@ -135,10 +185,11 @@ EffectPlayer::~EffectPlayer()
     closeSink();
 }
 
-void EffectPlayer::postCmd(Cmd c, const QString &path, qint64 ms)
+void EffectPlayer::postCmd(Cmd c, const QString &path, qint64 ms, qint64 seq)
 {
     QMutexLocker lk(&m_mtx);
     m_sh.cmd = c;
+    m_sh.cmdSeq = seq;
     if (!path.isEmpty()) m_sh.path = path;
     m_sh.argMs = ms;
     lk.unlock();
@@ -162,6 +213,9 @@ void EffectPlayer::loadAsync(const QString &mp3Path, qint64 startMs)
     m_loaded = false;
     m_pendingPlay = false;
     m_endEmitted = false;
+    m_audioStarted = false;
+    m_seekFlushTimer.stop();
+    m_pendingSeekFlushMs = -1;
     m_durationMs = 0;
     m_starvedMs = 0;
     m_lastReportedMs = -1;
@@ -179,7 +233,10 @@ void EffectPlayer::loadAsync(const QString &mp3Path, qint64 startMs)
         // 位置基准先按起点记（duration 未知，先给 0 起点；onIndexed 后重算）
         m_sh.pendingStartMs = qMax<qint64>(0, startMs);
     }
-    if (!m_thread->isRunning()) m_thread->start(QThread::LowPriority);
+    // ⚠ 优先级不能再是 Low：拖动主窗口/缩放时 QML 渲染占满 CPU，低优先级解码线程
+    //   会被饿死，2s ring 耗尽后欠载卡顿（用户"长时间疯狂移动播放卡顿"）。
+    //   音频解码是实时性需求，Normal 优先级足够又不会抢 QML 的响应。
+    if (!m_thread->isRunning()) m_thread->start(QThread::NormalPriority);
     postCmd(CmdLoad, mp3Path, startMs);
 }
 
@@ -236,27 +293,32 @@ void EffectPlayer::play()
     }
     m_cond.wakeAll();
 
-    if (!m_sink) {
-        if (!m_pull) m_pull = new PullDevice(this);
-        const QAudioDevice dev = QMediaDevices::defaultAudioOutput();
-        if (!openSink(dev)) {
-            qWarning() << "[fx] 输出设备不可用，音效播放无法开始";
-            return;
-        }
-    }
     if (!m_pull) m_pull = new PullDevice(this);
+    const QAudioDevice dev = QMediaDevices::defaultAudioOutput();
+    if (!openSink(dev)) {
+        qWarning() << "[fx] 输出设备不可用，音效播放无法开始";
+        return;
+    }
 
     applyVolume();
     m_sink->start(m_pull);
-    if (m_sink->state() != QAudio::ActiveState) {
-        qWarning() << "[fx] sink 未进入 Active：state=" << int(m_sink->state())
-                   << "err=" << int(m_sink->error());
-    }
     if (!m_playing) {
         m_playing = true;
+        m_audioStarted = false;
         m_endEmitted = false;
         m_probe.start();
-        emit playbackStateChanged(3);   // Playing
+        // ⚠ 不在这里发 Playing：QAudioSink::start() 是异步的，此时音频还没真正流出，
+        //   提前发会让 UI 在"转圈→播放(▶)"之间闪现（见 pullRead 里的首批真实帧锚点）。
+    }
+    if (m_sink->state() != QAudio::ActiveState) {
+        // 启动即失败（设备被拔/格式失效）：不会有真实帧拉出，若不上报状态，上层会一直转圈。
+        // 兜底发一次 Playing（并标记已发，防后面若又激活时 pullRead 重发）。
+        qWarning() << "[fx] sink 未进入 Active：state=" << int(m_sink->state())
+                   << "err=" << int(m_sink->error());
+        if (!m_audioStarted) {
+            m_audioStarted = true;
+            emit playbackStateChanged(3);
+        }
     }
 }
 
@@ -264,7 +326,10 @@ void EffectPlayer::pause()
 {
     if (!m_playing) return;
     m_playing = false;
+    m_audioStarted = false;
     m_probe.stop();
+    m_seekFlushTimer.stop();
+    m_pendingSeekFlushMs = -1;
     {
         QMutexLocker lk(&m_mtx);
         m_sh.paused = true;
@@ -281,7 +346,10 @@ void EffectPlayer::stop()
 {
     m_playing = false;
     m_pendingPlay = false;
+    m_audioStarted = false;
     m_probe.stop();
+    m_seekFlushTimer.stop();
+    m_pendingSeekFlushMs = -1;
     closeSink();
     {
         QMutexLocker lk(&m_mtx);
@@ -320,12 +388,28 @@ void EffectPlayer::seek(qint64 ms)
         clearRingLocked();
         m_sh.eof = false;
     }
-    postCmd(CmdSeek, QString(), ms);
+    const qint64 seq = ++m_seekSeq;
+    m_pendingSeekSeq = seq;
+    postCmd(CmdSeek, QString(), ms, seq);
 
-    // 播放中：重启 sink 丢弃它内部的旧位置数据，使跳转立刻见效
+    // 播放中：先停旧 sink，再用去抖计时器重建（开全新 WASAPI 客户端），把旧音频/旧缓冲
+    // 一并丢弃。⚠ 实测 Qt6.8 Windows 的 stop()/start()/reset() 都不排空 WASAPI 缓冲
+    //   （reset() 实测是 no-op）：旧音频会继续播到缓冲排空才换到新落点
+    //   （用户"拖进度条不是实时跳，在原时长继续播一会才跳"）。只有重建 QAudioSink
+    //   开全新 WASAPI 客户端才是干净落点。三处缺一不可：
+    //   ① m_sink->stop()：旧 sink 若继续拉流会吃掉 ring 里的新帧（灌进它自己的缓冲），
+    //      重建后 ring 是空的 → start() 预填静音 → 位置照样晚到；
+    //   ② 去抖 ~25ms 等管线把新落点的数据灌满 ring（管线解码快，远小于 25ms）；
+    //   ③ 重建 sink 后 start() 拉到的是真实帧，位置立刻落 ms，无静音间隙。
+    //   重建不 delete 旧 sink（收进 m_retiredSinks 留到析构），否则 WASAPI 渲染线程竞态会
+    //   崩堆——见 m_seekFlushTimer 回调里的详细注释。
+    // 拖动时连续 seek：若去抖计时器已在跑（上一次 seek 已停 sink、等重建），这里只更新目标
+    //   并重置计时器，不再重复 stop；计时器到点重建 sink，使拖动中的音频以 ~25ms 步进跟随
+    //   目标（不再等完全松手才跳），又不会每个鼠标事件都开一次新 WASAPI。
     if (m_playing && m_sink) {
-        m_sink->stop();
-        m_sink->start(m_pull);
+        if (!m_seekFlushTimer.isActive()) m_sink->stop();
+        m_pendingSeekFlushMs = ms;
+        m_seekFlushTimer.start();
     }
     emit positionChanged(ms);
 }
@@ -348,6 +432,9 @@ void EffectPlayer::applyVolume()
 qint64 EffectPlayer::inFlightFrames() const
 {
     if (!m_sink || !m_playing) return 0;
+    // 重建 sink 后 start() 是异步的：未真正出声（非 Active）时 bytesFree() 仍报 0，
+    // 若按 (m_bufferBytes-0) 折算会把位置拉回 1.5s（启动瞬态误判）。未出声就没有在途帧。
+    if (m_sink->state() != QAudio::ActiveState) return 0;
     const qint64 free = m_sink->bytesFree();
     qint64 n = (m_bufferBytes - free) / qMax<qint64>(1, qint64(m_bytesPerFrame));
     return n < 0 ? 0 : n;
@@ -480,16 +567,39 @@ bool EffectPlayer::openSink(const QAudioDevice &device)
 {
     if (!negotiateFormat(device)) return false;
     if (!m_pull) m_pull = new PullDevice(this);
+    // 设备/格式都没变 → 复用已停的 sink（避免播放中 delete m_sink，见头文件 m_retiredSinks）。
+    // 设备变了或源采样率变了（m_format 变）→ 旧 sink 先停、收进退役列表，另起新的。
+    if (m_sink && m_sinkFormat == m_format && m_sinkDevice == device.description()) {
+        // 复用：sink 此刻必是 stopped（stop()/pause() 已停），start() 会重新拉流。
+        // ⚠ closeSink() 会把 m_pull close 掉（停用旧 sink 拉流）；复用前必须重开，
+        //   否则新歌 start() 拿到的是已关闭的 QIODevice → 一根数据都拉不到 → position=0。
+        if (m_pull && !m_pull->isOpen()) m_pull->open(QIODevice::ReadOnly);
+        return true;
+    }
+    if (m_sink) {
+        m_sink->stop();
+        m_retiredSinks.append(m_sink);
+        m_sink = nullptr;
+    }
     m_sink = new QAudioSink(device, m_format, this);
     m_sink->setBufferSize(qint64(m_bufferBytes));
+    m_sinkFormat = m_format;
+    m_sinkDevice = device.description();
+    if (m_pull && !m_pull->isOpen()) m_pull->open(QIODevice::ReadOnly);
     applyVolume();
     return true;
 }
 
 void EffectPlayer::closeSink()
 {
-    if (m_sink) { m_sink->stop(); delete m_sink; m_sink = nullptr; }
-    if (m_pull) { m_pull->close(); delete m_pull; m_pull = nullptr; }
+    // ⚠ 只 stop 不 delete：播放中 delete m_sink（哪怕先 stop 再删）实测会间歇崩堆
+    //   （Qt6.8 WASAPI 渲染线程在 stop() 返回后仍可能在摸 m_pull/QIODevice 内部状态）。
+    //   sink 由 openSink 按需复用/重建；最终在 ~EffectPlayer 里随 QObject 子对象/退役列表
+    //   一并销毁（那时管线线程已 join、m_pull 仍在，天然安全）。
+    if (m_sink) m_sink->stop();
+    // m_pull 也不 delete：它是 EffectPlayer 的 QObject 子对象，随父在 ~EffectPlayer 销毁，
+    //   此时所有 QAudioSink 都已析构、引擎线程已停，天然安全。只 close 不删。
+    if (m_pull) m_pull->close();
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +646,12 @@ qint64 EffectPlayer::pullRead(char *out, qint64 maxlen)
     m_delivered.fetchAndAddRelaxed(int(take / m_bytesPerFrame));
     lk.unlock();
     m_cond.wakeAll();          // 腾出空位，叫醒可能在等的后台线程
+    // 首批真实帧已交付给声卡 → 这才是"真正出声"的锚点：此时才发 Playing，
+    // 上层才能收转圈（否则 QML 在"isLoading 已假、isPlaying 未真"空档闪现 ▶）。
+    if (take > 0 && m_playing && !m_audioStarted) {
+        m_audioStarted = true;
+        emit playbackStateChanged(3);
+    }
     return take;
 }
 
@@ -565,6 +681,7 @@ void EffectPlayer::Pipeline::run()
 
     struct Job {
         Cmd cmd = CmdNone;
+        qint64 seq = 0;
         QString path;
         qint64 argMs = 0;
     };
@@ -574,6 +691,8 @@ void EffectPlayer::Pipeline::run()
         Job j;
         j.cmd = p->m_sh.cmd;
         p->m_sh.cmd = CmdNone;
+        j.seq = p->m_sh.cmdSeq;
+        p->m_sh.cmdSeq = 0;
         j.path = p->m_sh.path;
         j.argMs = p->m_sh.argMs;
         return j;
@@ -742,6 +861,10 @@ void EffectPlayer::Pipeline::run()
             if (src) {
                 hardReset();
                 src->seekToSample(job.argMs * qMax(1, srcRate) / 1000);
+            }
+            {
+                QMutexLocker lk(&p->m_mtx);
+                p->m_sh.appliedSeekSeq = job.seq;
             }
             continue;
         }

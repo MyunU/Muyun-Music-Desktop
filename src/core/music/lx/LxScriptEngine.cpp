@@ -747,10 +747,11 @@ JSValue LxScriptEngine::jsRequest(JSContext *ctx, JSValueConst, int argc, JSValu
     if (isPost && postBody.isEmpty() && !form.isEmpty())
         postBody = serializeForm(form);
 
-    // 在调用线程用局部 QNAM 同步执行（自带阻塞事件循环，跨线程安全）
-    QNetworkAccessManager nam;
+    // 在专用网络线程同步执行（HttpClient::execOnNetThread）。⚠ 不能在 LX worker 线程用
+    // 局部 QNAM + QEventLoop 泵：那会嵌套处理 worker 队列里主线程/取源投递的
+    // BlockingQueuedConnection（loadScript/musicUrl），重入 m_mutex → 切换音源卡死。
     const HttpResponse resp =
-        HttpClient::instance()->execRequest(&nam, url, postBody, isPost, opt);
+        HttpClient::instance()->execOnNetThread(url, postBody, isPost, opt);
 
     // 响应对象：{ statusCode, statusMessage, headers, body }
     //
@@ -1319,10 +1320,9 @@ bool LxScriptEngine::loadScript(const QString &path, QString *error)
                     break;
                 }
             } else if (!m_timers.isEmpty()) {
-                // ⚠ 关键：GUI 线程（主线程）加载时泵 Qt 事件循环，避免"脚本加载卡死 UI"；
-                //   同时保证 QuickJS 实例在**主线程**创建（1.1.5 在 worker 线程加载导致
-                //   跨线程调用 musicUrl 返回空 → 播放失败兜底酷我，用户实测确认）。
-                //   非 GUI 线程才 msleep（worker 线程泵事件循环是 UB，见 pumpUntilDone 注释）。
+                // 独立测试可能在 GUI 线程调用本引擎，此时泵事件循环避免脚本加载卡死 UI。
+                // 生产链路由 MusicSdk 的专用 LX 线程调用，走 msleep 分支；QuickJS 实例
+                // 的创建、使用和销毁始终在该线程内完成。
                 if (QThread::currentThread() == QCoreApplication::instance()->thread())
                     QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
                 else

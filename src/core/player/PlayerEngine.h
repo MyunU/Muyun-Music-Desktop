@@ -145,9 +145,9 @@ private:
     QMediaPlayer *ensurePlayer();
     /// 判断文件头是否为有效音频（排除 JSON/HTML 错误响应）
     static bool isAudioFile(const QString &path);
-    /// 设备切换后的"跳回原位置"：仅在媒体已加载（Loaded/Buffered）时生效——
-    /// setPosition 在 setSource 后媒体未加载完会被 FFmpeg 后端静默丢弃（切设备从头播放的根因）
-    void tryApplyResumeSeek();
+    /// 应用挂起的 seek：仅在媒体已加载（Loaded/Buffered）时生效——
+    /// setPosition 在 setSource 后媒体未加载完会被 FFmpeg 后端静默丢弃（切设备从头播放的根因）。
+    void tryApplyPendingSeek();
 
     QMediaPlayer *m_player = nullptr;
     QAudioOutput *m_output = nullptr;
@@ -192,8 +192,8 @@ private:
     QMediaDevices *m_mediaDevices = nullptr;
     QAudioDevice m_lastDevice;
     bool m_deviceInit = false;
-    qint64 m_resumedPosition = -1;
-    bool m_resumeAfterSwitch = false;
+    /// 挂起的 seek 目标（媒体未就绪/设备切换期间保留，就绪后统一应用）
+    qint64 m_pendingSeekMs = -1;
 };
 
 } // namespace Muyun

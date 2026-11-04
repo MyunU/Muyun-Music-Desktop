@@ -8,6 +8,7 @@
 #include <QVariantList>
 #include <QStringList>
 #include <QPointer>
+#include <QHash>
 
 namespace Muyun {
 
@@ -45,7 +46,7 @@ class SettingsController : public QObject
     Q_PROPERTY(qint64 otherCacheSize READ otherCacheSize NOTIFY otherCacheSizeChanged)
     Q_PROPERTY(QString activeLxSourceId READ activeLxSourceId NOTIFY lxSourcesChanged)
     Q_PROPERTY(QVariantMap lxUpdateAlert READ lxUpdateAlert NOTIFY lxUpdateAlertChanged)
-    /// 音源脚本加载中（切换音源时主线程同步加载 QuickJS，UI 需禁用切换/显示加载中）
+    /// 音源脚本加载中（切换音源时异步排队到 LX worker，UI 需禁用切换/显示加载中）
     Q_PROPERTY(bool lxLoading READ lxLoading NOTIFY lxLoadingChanged)
     /// 是否允许显示更新提醒（用户可在设置里关闭）
     Q_PROPERTY(bool allowUpdateAlert READ allowUpdateAlert WRITE setAllowUpdateAlert NOTIFY allowUpdateAlertChanged)
@@ -172,10 +173,12 @@ private:
     void loadLxSources();
     void saveLxSources();
     QString sourcesDir() const;
-    /// 把当前活跃脚本同步加载到 MusicSdk 的 LX 引擎（内部走异步，见下）
+    /// 把当前活跃脚本排队到 MusicSdk 的 LX 引擎（内部走异步，见下）
     void syncActiveLxScript();
-    /// 真正执行脚本加载（可能在 worker 线程）。返回是否成功 + 错误串。
+    /// 同步脚本加载（保留给 CLI 自检；设置页走 loadLxScriptAsync）
     static bool doLoadLxScript(const QString &path, QString *err);
+    void onLxScriptLoadFinished(quint64 requestId, bool ok, const QString &error);
+    void onLxScriptValidationFinished(quint64 requestId, bool ok, const QString &error);
     /// 把活跃音源的名称/版本/描述合并进更新提醒 Map（脚本只 send log+updateUrl）
     void mergeActiveSourceMeta(QVariantMap &alert);
     bool lxLoading() const { return m_lxLoading; }
@@ -189,6 +192,23 @@ private:
     bool m_lxLoading = false;
     /// 加载进行中又收到新的目标 → 记下来，本轮完成后补做（避免"点了最后一个却没生效"）
     bool m_lxPendingReload = false;
+    /// 当前异步加载请求对应的目标脚本（请求完成后据此判断是否需要补做）
+    QString m_lxLoadingPath;
+    quint64 m_lxActiveLoadRequest = 0;
+    /// 更新提醒异步读取代际：新一轮切源/读取递增，旧回调据此丢弃
+    quint64 m_lxAlertSeq = 0;
+    /// 主动检查更新：加载完成后若仍无 alert，提示"已是最新版本"
+    bool m_lxCheckUpdateAfterLoad = false;
+    /// 用户主动切换音源的目标名（非空才在加载成功时提示"已切换音源"）。
+    /// 启动加载/启用停用/删除不置位，避免误报；setActiveLxSource 置位，
+    /// onLxScriptLoadFinished 成功时消费并清空。
+    QString m_lxSwitchNotifyName;
+    /// 导入候选：异步验证期间暂存，成功后入库，失败只删候选文件
+    struct PendingLxImport {
+        QString scriptPath;
+        LxSourceInfo info;
+    };
+    QHash<quint64, PendingLxImport> m_pendingLxImports;
     QString m_exitAction = QStringLiteral("ask");
     QString m_playerStyle = QStringLiteral("amll");
     bool m_lyricTranslation = true;

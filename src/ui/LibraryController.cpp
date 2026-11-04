@@ -11,6 +11,8 @@
 #include <QThread>
 #include <QSysInfo>
 #include <QSet>
+#include <QtConcurrent>
+#include <QFutureWatcher>
 
 namespace Muyun {
 
@@ -696,24 +698,57 @@ void LibraryController::load()
 
 void LibraryController::save()
 {
+    // ⚠ 保留同步入口（load 迁移路径用），但正式 UI 走 saveAsync()。
+    //   这里不直接落盘：统一交给 saveAsync 的快照/串行机制，避免两套写序。
+    saveAsync();
+}
+
+void LibraryController::saveAsync()
+{
+    if (m_saveRunning) {
+        m_savePending = true;
+        return;
+    }
+
+    // 主线程拿浅快照（QVector 隐式共享 COW）：后台读快照安全，
+    // 主线程随后改 m_favorites 只会 COW 自己那份，不破坏快照。
+    const QVector<Song> favSnap = m_favorites;
+    const QVector<Song> recentSnap = m_recent;
+    const QVector<Playlist> plSnap = m_playlists;
+
+    m_saveRunning = true;
     auto *store = DocumentStore::instance();
-    QVariantMap doc = store->readAll(QStringLiteral("user"));
+    auto *watcher = new QFutureWatcher<void>(this);
+    connect(watcher, &QFutureWatcher<void>::finished, this,
+            [this, watcher]() {
+                watcher->deleteLater();
+                m_saveRunning = false;
+                if (m_savePending) {
+                    m_savePending = false;
+                    saveAsync();   // 期间又有变更：拿最新快照再存一次
+                }
+            });
+    watcher->setFuture(QtConcurrent::run([store, favSnap, recentSnap, plSnap]() {
+        QVariantMap doc = store->readAll(QStringLiteral("user"));
 
-    auto writeSongs = [](const QVector<Song> &songs) {
-        QVariantList out;
-        for (const auto &s : songs) out.append(s.toMap());
-        return QVariant(out);
-    };
+        auto writeSongs = [](const QVector<Song> &songs) {
+            QVariantList out;
+            out.reserve(songs.size());
+            for (const auto &s : songs) out.append(s.toMap());
+            return QVariant(out);
+        };
 
-    doc[QStringLiteral("favorites")] = writeSongs(m_favorites);
-    doc[QStringLiteral("localFavorites")] = QVariantList(); // 收藏已合并，写空清除旧键
-    doc[QStringLiteral("recentlyPlayed")] = writeSongs(m_recent);
+        doc[QStringLiteral("favorites")] = writeSongs(favSnap);
+        doc[QStringLiteral("localFavorites")] = QVariantList(); // 收藏已合并，写空清除旧键
+        doc[QStringLiteral("recentlyPlayed")] = writeSongs(recentSnap);
 
-    QVariantList plArr;
-    for (const auto &p : m_playlists) plArr.append(p.toMap());
-    doc[QStringLiteral("playlists")] = plArr;
+        QVariantList plArr;
+        plArr.reserve(plSnap.size());
+        for (const auto &p : plSnap) plArr.append(p.toMap());
+        doc[QStringLiteral("playlists")] = plArr;
 
-    store->writeAll(QStringLiteral("user"), doc);
+        store->writeAll(QStringLiteral("user"), doc);
+    }));
 }
 
 } // namespace Muyun

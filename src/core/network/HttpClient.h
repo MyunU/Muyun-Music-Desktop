@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QThread>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QVariantMap>
@@ -97,6 +98,13 @@ public:
     HttpResponse execRequest(QNetworkAccessManager *nam, const QString &url,
                              const QByteArray &data, bool isPost,
                              const HttpOptions &opt);
+    /// 在专用网络线程上执行一次同步请求。
+    /// 供 LX 脚本 worker 使用：脚本 HTTP 若在 worker 线程用局部 QNAM + QEventLoop 泵，
+    /// 会嵌套处理 worker 队列里主线程/取源投递的 BlockingQueuedConnection（loadScript/
+    /// musicUrl），重入 LxScriptEngine 的 m_mutex → 切换音源卡死。投递到独立网络线程，
+    /// worker 阻塞等待结果但不泵自己的事件循环，从根上消除嵌套投递。
+    HttpResponse execOnNetThread(const QString &url, const QByteArray &data,
+                                 bool isPost, const HttpOptions &opt);
     /// op: 0=get, 1=post, 2=head
     HttpResponse execOp(QNetworkAccessManager *nam, const QString &url,
                         const QByteArray &data, int op,
@@ -118,7 +126,9 @@ public:
     void clearProxy();
 
 private:
+    ~HttpClient() override;
     QNetworkAccessManager *m_nam = nullptr;
+    QThread *m_netThread = nullptr;
     static std::atomic<bool> s_shuttingDown;
 };
 

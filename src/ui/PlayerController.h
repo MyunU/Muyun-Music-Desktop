@@ -10,6 +10,7 @@
 #include <QStringList>
 #include <QVector>
 #include <QTimer>
+#include <QThreadPool>
 #include <memory>
 
 namespace Muyun {
@@ -79,6 +80,7 @@ class PlayerController : public QObject
 
 public:
     explicit PlayerController(QObject *parent = nullptr);
+    ~PlayerController() override;
 
     QVariantMap currentSongMap() const;
     Song currentSong() const { return m_currentSong; }
@@ -157,6 +159,13 @@ public:
                              const QString &playlistName);
     /// 单独重新获取当前歌曲歌词（不影响播放进度）
     Q_INVOKABLE void reloadLyric();
+    /// 歌词专用线程池：与取源/封面/搜索/下载/首页/本地扫描共用的 QtConcurrent 全局池隔离。
+    /// 根因：切歌瞬间 resolveAndPlay 占住全局池线程，歌词 worker 排队饿死迟迟不出，
+    /// 用户被迫手动点"加载歌词"。进程级生命周期；退出/自检用 drainLyricPool() 排空。
+    static QThreadPool *lyricPool();
+    /// 退出/自检收尾：等歌词专用池排空（调用前须已 HttpClient::beginShutdown，
+    /// 在途请求 ≤200ms 中止，不会久等）。
+    static void drainLyricPool();
 
     /// 加载当前歌曲的评论（page 从 1 起；hot=true 热门，false 最新）。
     /// 同步阻塞调用走 QtConcurrent，完成后用 commentsReady 把结果交回 QML。

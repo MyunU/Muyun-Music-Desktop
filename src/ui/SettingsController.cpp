@@ -65,14 +65,22 @@ SettingsController::SettingsController(LibraryController *library, QObject *pare
 
     // 注册 LX 脚本更新提醒回调：脚本可能异步 send('updateAlert')（晚于 loadScript 返回），
     // 通过回调立即感知，而非等下次 syncActiveLxScript 轮询。
-    MusicSdk::instance()->setUpdateAlertCallback([this](const QVariantMap &info) {
-        QMetaObject::invokeMethod(this, [this, info]() {
-            if (!m_allowUpdateAlert) return;
-            m_updateAlert = info;
-            mergeActiveSourceMeta(m_updateAlert);
-            emit lxUpdateAlertChanged();
+    MusicSdk *sdk = MusicSdk::instance();
+    QPointer<SettingsController> self(this);
+    sdk->setUpdateAlertCallback([self](const QVariantMap &info) {
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, info]() {
+            if (!self) return;
+            if (!self->m_allowUpdateAlert) return;
+            self->m_updateAlert = info;
+            self->mergeActiveSourceMeta(self->m_updateAlert);
+            emit self->lxUpdateAlertChanged();
         }, Qt::QueuedConnection);
     });
+    connect(sdk, &MusicSdk::lxScriptLoadFinished,
+            this, &SettingsController::onLxScriptLoadFinished);
+    connect(sdk, &MusicSdk::lxScriptValidationFinished,
+            this, &SettingsController::onLxScriptValidationFinished);
 
     loadLxSources();
     // 关闭窗口行为（ask/minimize/exit），持久化
@@ -408,16 +416,15 @@ QVariantList SettingsController::lxSources() const
 
 QString SettingsController::activeLxSourceId() const { return m_activeId; }
 
-/// 把当前活跃脚本同步加载到 MusicSdk 的 LX 引擎
+/// 同步脚本加载（保留给 CLI 自检；设置页走 loadLxScriptAsync）
 bool SettingsController::doLoadLxScript(const QString &path, QString *err)
 {
-    // 可能在 worker 线程执行：只碰 MusicSdk 的引擎加载（内部已用读写锁护住实例指针）。
+    // 可能在任意调用线程执行；MusicSdk 会同步投递到 LX 专用线程。
     return MusicSdk::instance()->loadLxScript(path, err);
 }
 
 void SettingsController::syncActiveLxScript()
 {
-    // 找到活跃且启用的脚本路径
     QString activePath;
     for (const auto &s : m_sources) {
         if (s.id == m_activeId && s.enabled) {
@@ -426,40 +433,64 @@ void SettingsController::syncActiveLxScript()
         }
     }
 
-    // ⚠ 主线程同步加载：QuickJS 必须在主线程创建（worker 线程加载 → 跨线程调用
-    //   musicUrl 返回空 → 播放失败兜底酷我，用户实测确认）。加载期间 m_lxLoading=true
-    //   供 QML 禁用切换/显示"加载中"；loadScript 内等待脚本异步逻辑时会泵事件循环
-    //   （processEvents），UI 不会完全冻结。
+    // 加载期间 m_lxLoading=true 供 QML 禁用切换/显示“加载中”；脚本异步
+    // 初始化在 LX worker 内推进，不占用 GUI 事件循环。
     if (m_lxLoading) { m_lxPendingReload = true; return; }
     m_lxLoading = true;
+    m_lxLoadingPath = activePath;
     emit lxLoadingChanged();
+    ++m_lxAlertSeq;   // 作废仍在途的旧更新提醒回调（主线程绝不等 LX worker）
+    m_lxActiveLoadRequest = MusicSdk::instance()->loadLxScriptAsync(activePath);
+}
 
-    if (activePath.isEmpty()) {
-        doLoadLxScript(QString(), nullptr);
-        m_updateAlert.clear();
-        m_lxLoading = false;
-        emit lxLoadingChanged();
-        emit lxSourcesChanged();
-        return;
-    }
+void SettingsController::onLxScriptLoadFinished(quint64 requestId, bool ok,
+                                                const QString &error)
+{
+    if (requestId != m_lxActiveLoadRequest) return;   // 过期加载结果直接丢
+    const QString loadedPath = m_lxLoadingPath;
+    const bool pending = m_lxPendingReload;
+    m_lxLoading = false;
+    m_lxLoadingPath.clear();
+    m_lxActiveLoadRequest = 0;
 
-    QString err;
-    if (!doLoadLxScript(activePath, &err)) {
-        qWarning() << "[Settings] LX 脚本加载失败:" << err;
-        emit message(QStringLiteral("音源脚本加载失败：%1").arg(err));
+    MusicSdk *sdk = MusicSdk::instance();
+    if (loadedPath.isEmpty()) {
         m_updateAlert.clear();
         emit lxUpdateAlertChanged();
-    } else if (m_allowUpdateAlert) {
-        m_updateAlert = MusicSdk::instance()->lxUpdateAlert();
-        mergeActiveSourceMeta(m_updateAlert);
-        if (!m_updateAlert.isEmpty()) emit lxUpdateAlertChanged();
+    } else if (!ok) {
+        qWarning() << "[Settings] LX 脚本加载失败:" << error;
+        m_lxSwitchNotifyName.clear();
+        emit message(QStringLiteral("音源脚本加载失败：%1").arg(
+            error.isEmpty() ? QStringLiteral("未知错误") : error));
+        m_updateAlert.clear();
+        emit lxUpdateAlertChanged();
+    } else if (!pending) {
+        // 用户主动切换音源成功：给一个明确反馈（原来只有"正在加载"，成败无下文）
+        if (!m_lxSwitchNotifyName.isEmpty()) {
+            emit message(QStringLiteral("已切换音源：%1").arg(m_lxSwitchNotifyName));
+            m_lxSwitchNotifyName.clear();
+        }
+        // ⚠ 异步读更新提醒：此刻 LX worker 可能正被新脚本的取源请求占着，
+        //   同步 BlockingQueuedConnection 会让主线程卡住（用户"连续切源偶尔卡一下"）。
+        const quint64 alertSeq = ++m_lxAlertSeq;
+        sdk->requestLxUpdateAlert([this, alertSeq](const QVariantMap &alert) {
+            if (alertSeq != m_lxAlertSeq || m_lxLoading) return;   // 已切到别处/新一轮
+            m_updateAlert = alert;
+            mergeActiveSourceMeta(m_updateAlert);
+            emit lxUpdateAlertChanged();
+            if (m_lxCheckUpdateAfterLoad) {
+                m_lxCheckUpdateAfterLoad = false;
+                if (m_updateAlert.isEmpty())
+                    emit message(QStringLiteral("当前音源已是最新版本"));
+            }
+        });
     }
-    m_lxLoading = false;
+
     emit lxLoadingChanged();
     emit lxSourcesChanged();   // 让抽屉里"当前音源"勾选/状态刷新
 
     // 加载期间用户又切了一次 → 用最新目标补做一轮
-    if (m_lxPendingReload) {
+    if (pending) {
         m_lxPendingReload = false;
         syncActiveLxScript();
     }
@@ -501,11 +532,10 @@ void SettingsController::mergeActiveSourceMeta(QVariantMap &alert)
 
 void SettingsController::checkLxUpdate()
 {
-    // 主动触发更新检查：重新加载活跃脚本，让脚本有机会 send('updateAlert')
+    // 主动触发更新检查：重新加载活跃脚本，让脚本有机会 send('updateAlert')。
+    // 加载结果异步回来后才判断"已是最新"，不能在这里同步读 m_updateAlert。
+    m_lxCheckUpdateAfterLoad = true;
     syncActiveLxScript();
-    if (m_updateAlert.isEmpty()) {
-        emit message(QStringLiteral("当前音源已是最新版本"));
-    }
 }
 
 bool SettingsController::openLxUpdateUrl()
@@ -640,28 +670,34 @@ bool SettingsController::importLxSourceFile(const QString &filePath)
     out.write(content.toUtf8());
     out.close();
 
-    const QString prevActive = m_activeId;
-    m_sources.append(info);
-    if (m_activeId.isEmpty()) m_activeId = info.id;
-    saveLxSources();
+    // 先写候选文件，再用 worker 上的临时独立引擎验证，不替换当前活跃引擎。
+    // 验证成功后才入库；失败只删候选，不影响正在用的音源。
+    const quint64 requestId = MusicSdk::instance()->validateLxScriptAsync(info.scriptPath);
+    m_pendingLxImports.insert(requestId, {info.scriptPath, info});
+    return true;
+}
 
-    // 若新脚本会成为活跃音源 → 先验证 QuickJS 能加载，失败则回滚（避免"假导入成功"）
-    if (m_activeId == info.id) {
-        QString err;
-        if (!MusicSdk::instance()->loadLxScript(info.scriptPath, &err)) {
-            m_sources.removeLast();
-            m_activeId = prevActive;
-            QFile::remove(info.scriptPath);
-            saveLxSources();
-            syncActiveLxScript();   // 恢复原音源
-            emit importFailed(QStringLiteral("音源脚本加载失败：%1").arg(err));
-            return false;
-        }
+void SettingsController::onLxScriptValidationFinished(quint64 requestId, bool ok,
+                                                      const QString &error)
+{
+    auto it = m_pendingLxImports.find(requestId);
+    if (it == m_pendingLxImports.end()) return;   // 已被取消/过期
+    const PendingLxImport pending = it.value();
+    m_pendingLxImports.erase(it);
+
+    if (!ok) {
+        QFile::remove(pending.scriptPath);
+        emit importFailed(QStringLiteral("音源脚本加载失败：%1").arg(
+            error.isEmpty() ? QStringLiteral("未知错误") : error));
+        return;
     }
 
-    syncActiveLxScript();
-    emit message(QStringLiteral("已导入音源：%1").arg(info.name));
-    return true;
+    const bool becomesActive = m_activeId.isEmpty();
+    m_sources.append(pending.info);
+    if (becomesActive) m_activeId = pending.info.id;
+    saveLxSources();
+    if (becomesActive) syncActiveLxScript();
+    emit message(QStringLiteral("已导入音源：%1").arg(pending.info.name));
 }
 
 void SettingsController::importLxSourceUrl(const QString &url)
@@ -670,10 +706,15 @@ void SettingsController::importLxSourceUrl(const QString &url)
     // _tmp_*.js 垃圾；且"取目录里第一个 js"的自检可能挑中空文件报误导性失败）
     const QString savePath = QDir::tempPath() + QStringLiteral("/muyun_lx_import_") +
                              Crypto::randomHex(4) + QStringLiteral(".js");
-    auto *self = this;
+    QPointer<SettingsController> self(this);
     HttpClient::instance()->downloadFile(url, savePath, HttpOptions(), nullptr,
         [self, savePath](bool ok, const QString &err) {
+            if (!self) {
+                QFile::remove(savePath);
+                return;
+            }
             QMetaObject::invokeMethod(self, [self, savePath, ok, err]() {
+                if (!self) return;
                 if (!ok) {
                     QFile::remove(savePath);   // 下载失败也删（旧版漏了这行）
                     emit self->importFailed(err.isEmpty() ? QStringLiteral("下载失败") : err);
@@ -713,6 +754,10 @@ void SettingsController::setActiveLxSource(const QString &id)
 {
     if (m_activeId == id) return;
     m_activeId = id;
+    // 记下目标名：加载成功后提示"已切换音源"（启动加载/其它路径不置位，不误报）。
+    for (const auto &s : m_sources) {
+        if (s.id == id) { m_lxSwitchNotifyName = s.name; break; }
+    }
     saveLxSources();
     syncActiveLxScript();
 }

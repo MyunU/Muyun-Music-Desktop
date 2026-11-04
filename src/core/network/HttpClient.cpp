@@ -65,12 +65,49 @@ bool HttpClient::shuttingDown() { return s_shuttingDown.load(); }
 HttpClient::HttpClient(QObject *parent) : QObject(parent)
 {
     m_nam = new QNetworkAccessManager(this);
+    // 专用网络线程：LX 脚本 worker 的 HTTP 在这里执行，避免在 worker 线程用
+    // 局部 QNAM + QEventLoop 泵（会嵌套处理队列投递、重入 m_mutex → 切换音源卡死）。
+    m_netThread = new QThread(this);
+    m_netThread->setObjectName(QStringLiteral("MuyunNetThread"));
+    m_netThread->start();
+}
+
+HttpClient::~HttpClient()
+{
+    // 正常退出：beginShutdown() 已置 s_shuttingDown → 在途请求 200ms 内中止，
+    // execOnNetThread 也不再投递（回退当前线程），这里等线程收尾即可。
+    if (m_netThread) {
+        m_netThread->quit();
+        m_netThread->wait(5000);
+    }
 }
 
 HttpClient *HttpClient::instance()
 {
     if (!s_instance) s_instance = new HttpClient(qApp);
     return s_instance;
+}
+
+HttpResponse HttpClient::execOnNetThread(const QString &url, const QByteArray &data,
+                                         bool isPost, const HttpOptions &opt)
+{
+    const bool useNetThread = m_netThread && m_netThread->isRunning()
+                              && !s_shuttingDown.load();
+    if (!useNetThread) {
+        // 退出中/线程不可用：回退当前线程（局部 QNAM）。退出中无新投递，泵自身队列安全。
+        QNetworkAccessManager nam;
+        return execOp(&nam, url, data, isPost ? 1 : 0, opt);
+    }
+    HttpResponse resp;
+    // ⚠ 投递到专用网络线程并阻塞等待：LX worker 阻塞期间**不泵自己的事件循环**，
+    //   因此不会嵌套处理 worker 队列里主线程/取源投递的 loadScript/musicUrl →
+    //   从根上消除 LxScriptEngine m_mutex 重入死锁。
+    QMetaObject::invokeMethod(m_netThread, [this, url, data, isPost, opt, &resp]() {
+        // 局部 QNAM 在专用网络线程创建/使用：响应信号派发到本线程事件循环（execOp 泵）。
+        QNetworkAccessManager nam;
+        resp = execOp(&nam, url, data, isPost ? 1 : 0, opt);
+    }, Qt::BlockingQueuedConnection);
+    return resp;
 }
 
 static void applyOptions(QNetworkRequest &req, const HttpOptions &opt)

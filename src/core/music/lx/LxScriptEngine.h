@@ -36,7 +36,9 @@ namespace Muyun {
  * `ArrayBuffer.isView`）；`crypto.md5` 按桌面版对 UTF-8 字节求哈希。
  *
  * C++ 侧调用 musicUrl() 时：触发 handler -> 驱动 QuickJS 微任务/定时器直到 Promise settle。
- * 全部运行在调用线程，HTTP 使用局部 QNetworkAccessManager，跨线程安全。
+ * QuickJS runtime/context 有严格线程亲和性：同一实例的 loadScript/musicUrl/析构必须固定在
+ * 同一线程。内部 QMutex 只串行化调用，不能替代线程绑定；生产链路由 MusicSdk 的专用
+ * worker 线程持有实例。
  */
 class LxScriptEngine
 {

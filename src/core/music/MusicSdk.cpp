@@ -15,10 +15,110 @@
 #include <algorithm>
 #include <QCoreApplication>
 #include <QDebug>
+#include <QMetaObject>
+#include <QThread>
+#include <memory>
+#include <utility>
 
 namespace Muyun {
 
 static MusicSdk *s_instance = nullptr;
+
+/**
+ * QuickJS 的所有者：对象在 MusicSdk 构造时 moveToThread，之后只有该线程会碰引擎。
+ * 这里不提供信号槽，MusicSdk 用 BlockingQueuedConnection 投递操作并同步取回结果。
+ */
+class LxScriptWorker final : public QObject
+{
+public:
+    void initialize()
+    {
+        if (!m_engine) m_engine = std::make_unique<LxScriptEngine>();
+    }
+
+    void shutdown()
+    {
+        m_engine.reset();
+    }
+
+    bool inited() const
+    {
+        return m_engine && m_engine->inited();
+    }
+
+    QStringList declaredQualitys(const QString &source) const
+    {
+        return m_engine ? m_engine->declaredQualitys(source) : QStringList();
+    }
+
+    QString musicUrl(const QString &source, const QVariantMap &musicInfo,
+                     const QString &quality, QString *error)
+    {
+        return m_engine ? m_engine->musicUrl(source, musicInfo, quality, error) : QString();
+    }
+
+    QString lyric(const QString &source, const QVariantMap &musicInfo, QString *error)
+    {
+        return m_engine ? m_engine->lyric(source, musicInfo, error) : QString();
+    }
+
+    QString pic(const QString &source, const QVariantMap &musicInfo, QString *error)
+    {
+        return m_engine ? m_engine->pic(source, musicInfo, error) : QString();
+    }
+
+    QVariantMap scriptInfo() const
+    {
+        return m_engine ? m_engine->scriptInfo() : QVariantMap();
+    }
+
+    QVariantMap updateAlert() const
+    {
+        return m_engine ? m_engine->updateAlert() : QVariantMap();
+    }
+
+    void setUpdateAlertCallback(LxScriptEngine::UpdateAlertCallback cb)
+    {
+        if (m_engine) m_engine->setUpdateAlertCallback(std::move(cb));
+    }
+
+    bool loadScript(const QString &scriptPath, QString *error)
+    {
+        if (!m_engine) m_engine = std::make_unique<LxScriptEngine>();
+        return m_engine->loadScript(scriptPath, error);
+    }
+
+    /// 独立临时引擎验证：不替换当前活跃引擎，适合导入前的 QuickJS 真加载检查。
+    bool validateScript(const QString &scriptPath, QString *error)
+    {
+        LxScriptEngine probe;
+        return probe.loadScript(scriptPath, error);
+    }
+
+    void resetEngine()
+    {
+        m_engine = std::make_unique<LxScriptEngine>();
+    }
+
+private:
+    std::unique_ptr<LxScriptEngine> m_engine;
+};
+
+namespace {
+
+template<typename Fn>
+bool invokeOnLxWorker(LxScriptWorker *worker, QThread *thread, Fn &&fn)
+{
+    if (!worker || !thread || !thread->isRunning()) return false;
+    if (QThread::currentThread() == thread) {
+        fn();
+        return true;
+    }
+    return QMetaObject::invokeMethod(worker, std::forward<Fn>(fn),
+                                     Qt::BlockingQueuedConnection);
+}
+
+} // namespace
 
 // 检查点辅助：token 为空视为永不取消（保持旧行为），否则比较快照与当前代数。
 // 语义："这次取源已被上层 bump()，请尽早退出，别打下一档/下一平台的网络请求"。
@@ -30,13 +130,61 @@ static inline bool resolutionCancelled(const ResolutionToken *tok, quint64 snap)
 MusicSdk::MusicSdk(QObject *parent) : QObject(parent)
 {
     registerSources();
-    m_lxEngine = new LxScriptEngine();
+
+    m_lxThread = new QThread();
+    m_lxThread->setObjectName(QStringLiteral("MuyunLxWorker"));
+    m_lxWorker = new LxScriptWorker();
+    m_lxWorker->moveToThread(m_lxThread);
+    m_lxThread->start();
+
+    const bool ready = invokeOnLxWorker(m_lxWorker, m_lxThread, [worker = m_lxWorker]() {
+        worker->initialize();
+    });
+    if (!ready) {
+        qWarning() << "[LX] 专用线程启动失败，音源脚本暂不可用";
+    }
 }
 
 MusicSdk::~MusicSdk()
 {
-    delete m_lxEngine;
-    m_lxEngine = nullptr;
+    {
+        QWriteLocker wl(&m_lxEngineLock);
+        LxScriptWorker *worker = m_lxWorker;
+        QThread *thread = m_lxThread;
+        m_lxWorker = nullptr;
+        m_lxThread = nullptr;
+
+        if (thread) {
+            if (thread->isRunning() && worker) {
+                // 线程事件循环退出后 deleteLater 不保证执行，必须在循环运行中删除。
+                const bool delivered = QMetaObject::invokeMethod(
+                    worker,
+                    [worker]() {
+                        worker->shutdown();
+                        delete worker;
+                    },
+                    Qt::BlockingQueuedConnection);
+                if (!delivered) {
+                    worker->shutdown();
+                    delete worker;
+                }
+            } else if (worker) {
+                worker->shutdown();
+                delete worker;
+            }
+            if (thread->isRunning()) {
+                thread->quit();
+                if (!thread->wait(30000)) {
+                    qWarning() << "[LX] 专用线程退出超时，强制终止";
+                    thread->requestInterruption();
+                    thread->quit();
+                    thread->terminate();
+                    thread->wait(5000);
+                }
+            }
+            delete thread;
+        }
+    }
     qDeleteAll(m_sources);
     m_sources.clear();
 }
@@ -45,6 +193,112 @@ MusicSdk *MusicSdk::instance()
 {
     if (!s_instance) s_instance = new MusicSdk(qApp);
     return s_instance;
+}
+
+bool MusicSdk::lxEngineInitedLocked() const
+{
+    bool inited = false;
+    invokeOnLxWorker(m_lxWorker, m_lxThread, [worker = m_lxWorker, &inited]() {
+        inited = worker->inited();
+    });
+    return inited;
+}
+
+QStringList MusicSdk::lxDeclaredQualitysLocked(const QString &source) const
+{
+    QStringList qualitys;
+    invokeOnLxWorker(m_lxWorker, m_lxThread,
+                     [worker = m_lxWorker, source, &qualitys]() {
+        qualitys = worker->declaredQualitys(source);
+    });
+    return qualitys;
+}
+
+QString MusicSdk::lxMusicUrlLocked(const QString &source, const QVariantMap &musicInfo,
+                                   const QString &quality, QString *error) const
+{
+    QString url;
+    invokeOnLxWorker(m_lxWorker, m_lxThread,
+                     [worker = m_lxWorker, source, musicInfo, quality, error, &url]() {
+        url = worker->musicUrl(source, musicInfo, quality, error);
+    });
+    return url;
+}
+
+QString MusicSdk::lxLyricLocked(const QString &source, const QVariantMap &musicInfo,
+                                QString *error) const
+{
+    QString lyric;
+    invokeOnLxWorker(m_lxWorker, m_lxThread,
+                     [worker = m_lxWorker, source, musicInfo, error, &lyric]() {
+        lyric = worker->lyric(source, musicInfo, error);
+    });
+    return lyric;
+}
+
+QString MusicSdk::lxPicLocked(const QString &source, const QVariantMap &musicInfo,
+                              QString *error) const
+{
+    QString pic;
+    invokeOnLxWorker(m_lxWorker, m_lxThread,
+                     [worker = m_lxWorker, source, musicInfo, error, &pic]() {
+        pic = worker->pic(source, musicInfo, error);
+    });
+    return pic;
+}
+
+bool MusicSdk::lxLoadScriptLocked(const QString &scriptPath, QString *error)
+{
+    if (scriptPath.isEmpty()) {
+        invokeOnLxWorker(m_lxWorker, m_lxThread, [worker = m_lxWorker]() {
+            worker->resetEngine();
+        });
+        return false;
+    }
+
+    bool loaded = false;
+    const bool invoked = invokeOnLxWorker(
+        m_lxWorker, m_lxThread,
+        [worker = m_lxWorker, scriptPath, error, &loaded]() {
+            loaded = worker->loadScript(scriptPath, error);
+        });
+    if (!invoked && error) *error = QStringLiteral("音源脚本线程不可用");
+    return invoked && loaded;
+}
+
+QVariantMap MusicSdk::lxScriptInfoLocked() const
+{
+    QVariantMap info;
+    invokeOnLxWorker(m_lxWorker, m_lxThread, [worker = m_lxWorker, &info]() {
+        info = worker->scriptInfo();
+    });
+    return info;
+}
+
+QVariantMap MusicSdk::lxUpdateAlertLocked() const
+{
+    QVariantMap alert;
+    invokeOnLxWorker(m_lxWorker, m_lxThread, [worker = m_lxWorker, &alert]() {
+        alert = worker->updateAlert();
+    });
+    return alert;
+}
+
+void MusicSdk::lxSetUpdateAlertCallbackLocked(std::function<void(const QVariantMap &)> cb)
+{
+    QObject *context = this;
+    invokeOnLxWorker(
+        m_lxWorker, m_lxThread,
+        [worker = m_lxWorker, context, cb = std::move(cb)]() mutable {
+            worker->setUpdateAlertCallback(
+                [context, cb = std::move(cb)](const QVariantMap &info) mutable {
+                    if (!cb) return;
+                    QMetaObject::invokeMethod(
+                        context,
+                        [cb, info]() mutable { cb(info); },
+                        Qt::QueuedConnection);
+                });
+        });
 }
 
 namespace {
@@ -232,11 +486,11 @@ QString MusicSdk::resolveUrl(const Song &song, AudioQuality quality, AudioQualit
         }
     }
 
-    if (m_lxEngine && m_lxEngine->inited() && lxSong.hasLx) {
+    if (lxEngineInitedLocked() && lxSong.hasLx) {
         // 协议只有 128k/320k/flac/flac24bit 四档，且 inited.sources[src].qualitys
         // 就是"这个源支持哪些音质"的权威声明：先把自己的音质投影过去，
         // 再按声明过滤——没声明的档位直接跳过，别拿 undefined 去问脚本（白跑一次网络）。
-        const QStringList declared = m_lxEngine->declaredQualitys(lxSong.lx.source);
+        const QStringList declared = lxDeclaredQualitysLocked(lxSong.lx.source);
         const auto chain = qualityFallbackChain(quality);
         for (auto q : chain) {
             // 检查点：切歌/停止/pause/后台 → 立即返回，不再问下一档
@@ -252,7 +506,7 @@ QString MusicSdk::resolveUrl(const Song &song, AudioQuality quality, AudioQualit
             // ⚠ 补齐 musicInfo 字段（防脚本访问 undefined 报错）再调脚本
             QVariantMap info = lxSong.lx.toMap();
             completeLxInfo(info, lxSong);
-            const QString url = m_lxEngine->musicUrl(lxSong.lx.source, info, reqId);
+            const QString url = lxMusicUrlLocked(lxSong.lx.source, info, reqId);
             // ⚠ 拒绝"非空但必坏"的脚本返回：① 含 undefined 的坏链接（kg 缺 hash 拼出
             //   kg.php?id=undefined → 404）；② 轻量探测失败的链接（数字 songId 冒充
             //   songmid → 404；mg 空文件；HTML/JSON 错误页）。不拦下就当成功返回 →
@@ -396,12 +650,12 @@ QString MusicSdk::resolveUrlAtQuality(const Song &song, AudioQuality quality,
                 }
             }
         }
-        if (m_lxEngine && m_lxEngine->inited() && lxSong.hasLx) {
+        if (lxEngineInitedLocked() && lxSong.hasLx) {
             // 补齐 musicInfo 字段（防脚本访问 undefined 报错）再调脚本
             QVariantMap info = lxSong.lx.toMap();
             completeLxInfo(info, lxSong);
-            const QString url = m_lxEngine->musicUrl(lxSong.lx.source, info,
-                                                     qualityId(quality));
+            const QString url = lxMusicUrlLocked(lxSong.lx.source, info,
+                                                 qualityId(quality));
             // 同 resolveUrl：拒绝 "undefined" 坏链接 + 轻量探测坏 URL（404/空文件/HTML 错误页）
             if (!url.isEmpty() && !url.contains(QStringLiteral("undefined"))
                     && lxUrlLooksPlayable(url))
@@ -425,9 +679,9 @@ SongLyric MusicSdk::resolveLyric(const Song &song, const ResolutionToken *token)
     // 已接本地歌词接口）。脚本没给/给的不是合法歌词就走内置五源。
     {
         QReadLocker rl(&m_lxEngineLock);   // 护住 m_lxEngine，防异步切音源换实例
-        if (m_lxEngine && m_lxEngine->inited() && song.hasLx) {
+        if (lxEngineInitedLocked() && song.hasLx) {
             QString lxErr;
-            const QString raw = m_lxEngine->lyric(song.lx.source, song.lx.toMap(), &lxErr);
+            const QString raw = lxLyricLocked(song.lx.source, song.lx.toMap(), &lxErr);
             if (!raw.isEmpty()) {
                 const SongLyric probe = LyricParser::parseLrc(raw);
                 if (!probe.lines.isEmpty()) {
@@ -475,9 +729,9 @@ QString MusicSdk::resolveCover(const Song &song)
     // 歌曲自带封面直接用；为空且带 LX 元信息时，问脚本要封面（local 源 pic action）
     if (!song.cover.isEmpty()) return song.cover;
     QReadLocker rl(&m_lxEngineLock);   // 护住 m_lxEngine，防异步切音源换实例
-    if (m_lxEngine && m_lxEngine->inited() && song.hasLx) {
+    if (lxEngineInitedLocked() && song.hasLx) {
         QString lxErr;
-        const QString url = m_lxEngine->pic(song.lx.source, song.lx.toMap(), &lxErr);
+        const QString url = lxPicLocked(song.lx.source, song.lx.toMap(), &lxErr);
         if (!url.isEmpty()) return url;
     }
     return song.cover;
@@ -489,41 +743,122 @@ QString MusicSdk::resolveCover(const Song &song)
 
 bool MusicSdk::loadLxScript(const QString &scriptPath, QString *error)
 {
-    // 独占写锁：换引擎实例（delete+new）期间，禁止任何取源 worker 读旧指针。
+    // 独占写锁：加载/卸载与析构期间，禁止新的取源请求排队投递。
     QWriteLocker wl(&m_lxEngineLock);
-    if (!m_lxEngine) m_lxEngine = new LxScriptEngine();
-    if (scriptPath.isEmpty()) {
-        delete m_lxEngine;
-        m_lxEngine = new LxScriptEngine();
-        return false;
+    return lxLoadScriptLocked(scriptPath, error);
+}
+
+quint64 MusicSdk::loadLxScriptAsync(const QString &scriptPath)
+{
+    // ⚠ 不能在主线程持写锁等读锁：取源 worker 正持读锁调 lxMusicUrlLocked
+    //   （BlockingQueuedConnection 等 LX worker 的 musicUrl，脚本用 msleep 泵、单次可 20s+），
+    //   主线程写锁会一直等读锁释放 → 音源切换"一直加载中/卡死"。加载本就投递到 LX worker
+    //   串行执行（QuickJS 引擎固定在该线程），无需写锁；读锁只护住指针/请求号，投递完即释放。
+    QReadLocker rl(&m_lxEngineLock);
+    const quint64 id = ++m_lxNextRequestId;
+    LxScriptWorker *worker = m_lxWorker;
+    QThread *thread = m_lxThread;
+    if (!worker || !thread || !thread->isRunning()) {
+        QMetaObject::invokeMethod(this, [this, id]() {
+            emit lxScriptLoadFinished(id, false, QStringLiteral("音源脚本线程不可用"));
+        }, Qt::QueuedConnection);
+        return id;
     }
-    return m_lxEngine->loadScript(scriptPath, error);
+
+    auto run = [this, id, scriptPath](LxScriptWorker *w) {
+        QString err;
+        bool ok = true;
+        if (scriptPath.isEmpty()) {
+            w->resetEngine();
+        } else {
+            ok = w->loadScript(scriptPath, &err);
+        }
+        emit lxScriptLoadFinished(id, ok, err);
+    };
+    if (QThread::currentThread() == thread) {
+        run(worker);
+    } else {
+        QMetaObject::invokeMethod(worker, [worker, run = std::move(run)]() {
+            run(worker);
+        }, Qt::QueuedConnection);
+    }
+    return id;
+}
+
+quint64 MusicSdk::validateLxScriptAsync(const QString &scriptPath)
+{
+    // 同 loadLxScriptAsync：不在主线程阻塞等读锁，投递到 LX worker 串行验证。
+    QReadLocker rl(&m_lxEngineLock);
+    const quint64 id = ++m_lxNextRequestId;
+    LxScriptWorker *worker = m_lxWorker;
+    QThread *thread = m_lxThread;
+    if (!worker || !thread || !thread->isRunning()) {
+        QMetaObject::invokeMethod(this, [this, id]() {
+            emit lxScriptValidationFinished(id, false, QStringLiteral("音源脚本线程不可用"));
+        }, Qt::QueuedConnection);
+        return id;
+    }
+
+    auto run = [this, id, scriptPath](LxScriptWorker *w) {
+        QString err;
+        const bool ok = w->validateScript(scriptPath, &err);
+        emit lxScriptValidationFinished(id, ok, err);
+    };
+    if (QThread::currentThread() == thread) {
+        run(worker);
+    } else {
+        QMetaObject::invokeMethod(worker, [worker, run = std::move(run)]() {
+            run(worker);
+        }, Qt::QueuedConnection);
+    }
+    return id;
 }
 
 bool MusicSdk::hasLxScript() const
 {
     QReadLocker rl(&m_lxEngineLock);
-    return m_lxEngine && m_lxEngine->inited();
+    return lxEngineInitedLocked();
 }
 
 QString MusicSdk::lxScriptName() const
 {
     QReadLocker rl(&m_lxEngineLock);
-    if (!m_lxEngine || !m_lxEngine->inited()) return QString();
-    return m_lxEngine->scriptInfo().value(QStringLiteral("name")).toString();
+    if (!lxEngineInitedLocked()) return QString();
+    return lxScriptInfoLocked().value(QStringLiteral("name")).toString();
 }
 
 QVariantMap MusicSdk::lxUpdateAlert() const
 {
     QReadLocker rl(&m_lxEngineLock);
-    if (!m_lxEngine) return {};
-    return m_lxEngine->updateAlert();
+    return lxUpdateAlertLocked();
+}
+
+void MusicSdk::requestLxUpdateAlert(std::function<void(const QVariantMap &)> cb)
+{
+    if (!cb) return;
+    QReadLocker rl(&m_lxEngineLock);
+    LxScriptWorker *worker = m_lxWorker;
+    QThread *thread = m_lxThread;
+    if (!worker || !thread || !thread->isRunning()) {
+        QMetaObject::invokeMethod(this, [cb]() { cb(QVariantMap()); }, Qt::QueuedConnection);
+        return;
+    }
+    // ⚠ 用 QueuedConnection 投递：主线程绝不在 LX worker 忙取源时阻塞等待。
+    if (QThread::currentThread() == thread) {
+        const QVariantMap alert = worker->updateAlert();
+        QMetaObject::invokeMethod(this, [cb, alert]() { cb(alert); }, Qt::QueuedConnection);
+        return;
+    }
+    QMetaObject::invokeMethod(worker, [worker, this, cb = std::move(cb)]() {
+        const QVariantMap alert = worker->updateAlert();
+        QMetaObject::invokeMethod(this, [cb, alert]() { cb(alert); }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
 }
 
 void MusicSdk::setUpdateAlertCallback(std::function<void(const QVariantMap &)> cb)
 {
     QWriteLocker wl(&m_lxEngineLock);
-    if (m_lxEngine) m_lxEngine->setUpdateAlertCallback(std::move(cb));
+    lxSetUpdateAlertCallbackLocked(std::move(cb));
 }
 
 QVector<PlaylistSummary> MusicSdk::getRecommendPlaylists(const QString &code, int limit)

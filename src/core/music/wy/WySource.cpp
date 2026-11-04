@@ -781,31 +781,44 @@ QVariantList WySource::fetchTracksByIds(const QVariantList &trackIds)
     QVariantList out;
     if (trackIds.isEmpty()) return out;
 
-    QJsonArray cArr;
     QStringList idStrs;
     for (const auto &t : trackIds) {
         const QString sid = t.toMap().value(QStringLiteral("id")).toString();
         if (sid.isEmpty()) continue;
-        QJsonObject o;
-        o[QStringLiteral("id")] = sid.toLongLong();
-        cArr.append(o);
         idStrs.append(sid);
     }
-    if (cArr.isEmpty()) return out;
+    if (idStrs.isEmpty()) return out;
 
-    QVariantMap sd;
-    sd[QStringLiteral("c")] =
-        QString::fromUtf8(QJsonDocument(cArr).toJson(QJsonDocument::Compact));
-    // 参考工程同时传 c 与 ids 两种形式，实测两者都要带上
-    sd[QStringLiteral("ids")] =
-        QStringLiteral("[") + idStrs.join(QStringLiteral(",")) + QStringLiteral("]");
+    // ⚠ 超大歌单不能一次把全部 id 塞进 /api/v3/song/detail：请求体过长会被网易
+    //   拒掉（414/空 body），用户点开千首歌单就"一直加载"。参考工程按 1000 分批，
+    //   这里串行合并，风控最宽容。
+    constexpr int kBatch = 1000;
+    for (int i = 0; i < idStrs.size(); i += kBatch) {
+        if (HttpClient::shuttingDown()) break;
+        const QStringList batch = idStrs.mid(i, kBatch);
+        if (batch.isEmpty()) break;
 
-    const HttpResponse resp = weapiRequest(QStringLiteral("/api/v3/song/detail"), sd);
-    if (!resp.ok || resp.body.isEmpty()) return out;
-    QJsonParseError err;
-    const QJsonDocument doc = QJsonDocument::fromJson(resp.body, &err);
-    if (err.error != QJsonParseError::NoError) return out;
-    return doc.object().toVariantMap().value(QStringLiteral("songs")).toList();
+        QJsonArray cArr;
+        for (const auto &sid : batch) {
+            QJsonObject o;
+            o[QStringLiteral("id")] = sid.toLongLong();
+            cArr.append(o);
+        }
+        QVariantMap sd;
+        sd[QStringLiteral("c")] =
+            QString::fromUtf8(QJsonDocument(cArr).toJson(QJsonDocument::Compact));
+        // 参考工程同时传 c 与 ids 两种形式，实测两者都要带上
+        sd[QStringLiteral("ids")] =
+            QStringLiteral("[") + batch.join(QStringLiteral(",")) + QStringLiteral("]");
+
+        const HttpResponse resp = weapiRequest(QStringLiteral("/api/v3/song/detail"), sd);
+        if (!resp.ok || resp.body.isEmpty()) continue;   // 这一批失败不拖垮整个歌单
+        QJsonParseError err;
+        const QJsonDocument doc = QJsonDocument::fromJson(resp.body, &err);
+        if (err.error != QJsonParseError::NoError) continue;
+        out.append(doc.object().toVariantMap().value(QStringLiteral("songs")).toList());
+    }
+    return out;
 }
 
 // 网页兜底：weapi 被风控全量拦死时，直接抓 music.163.com/discover/toplist?id=X 页面里
@@ -841,6 +854,63 @@ QVector<Song> WySource::fetchToplistFromWeb(const QString &id, int want)
         for (const auto &a : o.value(QStringLiteral("artists")).toList())
             artists.append(a.toMap().value(QStringLiteral("name")).toString());
         if (artists.isEmpty()) {   // 个别榜只有单数 artist 字段
+            const QString one = o.value(QStringLiteral("artist")).toMap()
+                                    .value(QStringLiteral("name")).toString();
+            if (!one.isEmpty()) artists.append(one);
+        }
+        s.artist = Format::joinArtists(artists);
+        const QVariantMap al = o.value(QStringLiteral("album")).toMap();
+        s.album = al.value(QStringLiteral("name")).toString();
+        s.albumId = QString::number(al.value(QStringLiteral("id")).toLongLong());
+        s.cover = al.value(QStringLiteral("picUrl")).toString();
+        s.duration = o.value(QStringLiteral("duration")).toDouble() / 1000.0;
+        s.platform = Platform::Netease;
+        LxSongMeta lx;
+        lx.source = QStringLiteral("wy");
+        lx.songmid = s.id;
+        lx.albumId = s.albumId;
+        lx.img = s.cover;
+        s.lx = lx;
+        s.hasLx = true;
+        out.append(s);
+        if (want > 0 && out.size() >= want) break;
+    }
+    return out;
+}
+
+// 歌单详情网页兜底：与榜单页同款内嵌 JSON，但 URL 是 /playlist?id=X。
+// weapi 详情被风控时（连续空 body）重试极慢，网页一次 ~1-2s 拿全量，
+// 是用户"小芸歌单打开慢"的稳定快路径。
+QVector<Song> WySource::fetchPlaylistFromWeb(const QString &id, int want)
+{
+    QVector<Song> out;
+    HttpOptions opt;
+    opt.headers[QStringLiteral("User-Agent")] = QString::fromUtf8(kDefaultUA);
+    opt.headers[QStringLiteral("Referer")] = QStringLiteral("https://music.163.com/");
+    opt.timeoutMs = 12000;
+    const HttpResponse resp = HttpClient::instance()->get(
+        QStringLiteral("https://music.163.com/playlist?id=") + id, opt);
+    if (!resp.ok || resp.body.isEmpty()) return out;
+
+    static const QRegularExpression re(
+        QStringLiteral("song-list-pre-data[^>]*>(.*?)</textarea>"),
+        QRegularExpression::DotMatchesEverythingOption);
+    const QRegularExpressionMatch m = re.match(QString::fromUtf8(resp.body));
+    if (!m.hasMatch()) return out;
+
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(m.captured(1).toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isArray()) return out;
+
+    for (const auto &v : doc.array().toVariantList()) {
+        const QVariantMap o = v.toMap();
+        Song s;
+        s.id = QString::number(o.value(QStringLiteral("id")).toLongLong());
+        s.name = o.value(QStringLiteral("name")).toString();
+        QStringList artists;
+        for (const auto &a : o.value(QStringLiteral("artists")).toList())
+            artists.append(a.toMap().value(QStringLiteral("name")).toString());
+        if (artists.isEmpty()) {
             const QString one = o.value(QStringLiteral("artist")).toMap()
                                     .value(QStringLiteral("name")).toString();
             if (!one.isEmpty()) artists.append(one);
@@ -938,38 +1008,52 @@ Playlist WySource::getPlaylistDetail(const QString &id)
     req[QStringLiteral("n")] = 100000;
     req[QStringLiteral("p")] = 1;
 
-    // eapi 该端点已被风控全量拦死，走 weapi；风控抖动时重试 3 次
+    // eapi 该端点已被风控全量拦死，走 weapi。⚠ 只试 1 次：风控抖动时 3 次重试
+    //   （每次 500ms + 20s 超时）会让"小芸歌单打开"卡几十秒。失败立即走网页兜底，
+    //   ~1-2s 拿全量，稳定且快（用户反馈"歌单打开很慢/加载很慢"）。
     HttpResponse resp;
-    for (int attempt = 0; attempt < 3 && !HttpClient::shuttingDown(); ++attempt) {
+    if (!HttpClient::shuttingDown())
         resp = weapiRequest(QStringLiteral("/api/v3/playlist/detail"), req);
-        if (resp.ok && !resp.body.isEmpty()) break;
-        if (attempt < 2) QThread::msleep(500);
+
+    if (resp.ok && !resp.body.isEmpty()) {
+        QJsonParseError err;
+        const QJsonDocument doc = QJsonDocument::fromJson(resp.body, &err);
+        if (err.error == QJsonParseError::NoError) {
+            const QVariantMap data = doc.object().toVariantMap()
+                                         .value(QStringLiteral("playlist")).toMap();
+
+            pl.id = data.value(QStringLiteral("id")).toString();
+            pl.name = data.value(QStringLiteral("name")).toString();
+            pl.description = data.value(QStringLiteral("description")).toString();
+            pl.cover = data.value(QStringLiteral("coverImgUrl")).toString();
+            pl.creator = data.value(QStringLiteral("creator")).toMap()
+                             .value(QStringLiteral("nickname")).toString();
+            pl.platform = Platform::Netease;
+
+            QVariantList tracks = data.value(QStringLiteral("tracks")).toList();
+            const QVariantList trackIds = data.value(QStringLiteral("trackIds")).toList();
+            // weapi 最多只回 10 首，用全量 trackIds 补成完整歌单
+            if (tracks.size() <= 10) {
+                const QVariantList filled = fetchTracksByIds(trackIds);
+                if (filled.size() > tracks.size()) tracks = filled;
+            }
+            for (const auto &item : tracks)
+                pl.songs.append(toWySong(item.toMap()));
+
+            // 补全成功（曲目数对得上 trackIds 数）→ 直接用；否则下面网页兜底覆盖
+            if (!pl.songs.isEmpty() && pl.songs.size() >= trackIds.size())
+                return pl;
+        }
     }
-    if (!resp.ok || resp.body.isEmpty()) return pl;
 
-    QJsonParseError err;
-    const QJsonDocument doc = QJsonDocument::fromJson(resp.body, &err);
-    if (err.error != QJsonParseError::NoError) return pl;
-    const QVariantMap data = doc.object().toVariantMap()
-                                 .value(QStringLiteral("playlist")).toMap();
-
-    pl.id = data.value(QStringLiteral("id")).toString();
-    pl.name = data.value(QStringLiteral("name")).toString();
-    pl.description = data.value(QStringLiteral("description")).toString();
-    pl.cover = data.value(QStringLiteral("coverImgUrl")).toString();
-    pl.creator = data.value(QStringLiteral("creator")).toMap()
-                     .value(QStringLiteral("nickname")).toString();
-    pl.platform = Platform::Netease;
-
-    QVariantList tracks = data.value(QStringLiteral("tracks")).toList();
-    // weapi 最多只回 10 首，用全量 trackIds 补成完整歌单
-    if (tracks.size() <= 10) {
-        const QVariantList filled =
-            fetchTracksByIds(data.value(QStringLiteral("trackIds")).toList());
-        if (filled.size() > tracks.size()) tracks = filled;
+    // 网页兜底：weapi 失败/空 body/补不全 → 抓 /playlist?id=X 内嵌 JSON（全量）
+    if (!HttpClient::shuttingDown()) {
+        pl = Playlist();
+        pl.id = id;
+        pl.platform = Platform::Netease;
+        const QVector<Song> web = fetchPlaylistFromWeb(id, 0);
+        for (const auto &s : web) pl.songs.append(s);
     }
-    for (const auto &item : tracks)
-        pl.songs.append(toWySong(item.toMap()));
     return pl;
 }
 

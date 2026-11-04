@@ -10,6 +10,7 @@
 #include <QTimer>
 #include <QAtomicInt>
 #include <QAudioFormat>
+#include <QList>
 
 class QAudioSink;
 class QAudioDevice;
@@ -86,6 +87,7 @@ private:
     struct Shared
     {
         Cmd cmd = CmdNone;
+        qint64 cmdSeq = 0;                 ///< CmdSeek 的序号（后台完成时回写 appliedSeekSeq）
         QString path;
         qint64 argMs = 0;                  ///< load 起点 / seek 目标
         qint64 pendingStartMs = 0;         ///< 装载完成后要落到的起点
@@ -102,6 +104,7 @@ private:
         int frames = 0;                ///< 帧表条目数（minimp3 后端才有意义）
         QString backend;               ///< 实际用的解码后端："minimp3" / "ffmpeg"
         qint64 totalSamples = 0;
+        qint64 appliedSeekSeq = 0;         ///< 后台已执行到的 seek 序号（供 sink 重建握手）
 
         int outRate = 0;
         int outCh = 2;
@@ -143,7 +146,7 @@ private:
     bool openSink(const QAudioDevice &device);
     void closeSink();
     void applyVolume();
-    void postCmd(Cmd c, const QString &path = QString(), qint64 ms = 0);
+    void postCmd(Cmd c, const QString &path = QString(), qint64 ms = 0, qint64 seq = 0);
     void clearRingLocked();
     qint64 inFlightFrames() const;
     qint64 pullRead(char *out, qint64 maxlen);
@@ -162,6 +165,13 @@ private:
 
     QAudioSink *m_sink = nullptr;
     PullDevice *m_pull = nullptr;
+    /// 因设备/格式变化而被替换的旧 sink（已 stop）。⚠ 播放中绝不 delete m_sink：
+    ///   Qt6.8 Windows WASAPI 渲染线程在 stop() 返回后仍可能在摸 m_pull/QIODevice 内部
+    ///   状态，此时 delete 会间歇崩堆（0xC0000374）或让管线线程 2s 不退。所以被替换的
+    ///   sink 一律先停、收进这里，留到 ~EffectPlayer（管线线程已 join）再统一销毁。
+    QList<QAudioSink *> m_retiredSinks;
+    QAudioFormat m_sinkFormat;             ///< m_sink 创建时用的输出格式（复用判据）
+    QString m_sinkDevice;                  ///< m_sink 创建时用的设备名（复用判据）
     QString m_deviceName;
     QAudioFormat m_format;
     int m_outRate = 0;
@@ -172,6 +182,7 @@ private:
 
     bool m_loaded = false;
     bool m_playing = false;
+    bool m_audioStarted = false;               ///< play() 后首批真实帧已交付（收转圈/发 Playing 的锚）
     bool m_pendingPlay = false;            ///< 未就绪时就调了 play()
     qreal m_volume = 0.8;
     qint64 m_durationMs = 0;
@@ -181,13 +192,26 @@ private:
     bool m_endEmitted = false;
     QTimer m_probe;                        ///< 位置上报 + 结束判定
     qint64 m_lastReportedMs = -1;
+    qint64 m_seekSeq = 0;                  ///< 主线程 seek 序号（递增）
+    qint64 m_pendingSeekSeq = 0;           ///< 待 sink 重建时须等后台已应用到的序号
+    /// seek 落盘冲刷去抖：拖动进度条时连续 seek 只更新计数/命令，**不**每次鼠标事件都重建；
+    /// 停顿 ~25ms 后重建一次（重建开新 WASAPI 会话，连续拖以 ~25ms 步进跟随目标）。
+    QTimer m_seekFlushTimer;
+    qint64 m_pendingSeekFlushMs = -1;      ///< 待冲刷的 seek 目标（-1 = 无）
 
     static constexpr int kRingSeconds = 2;        ///< 环形缓冲容量（吸收主线程抖动）
-    // ⚠ 旧值 120ms 太小：拖标题栏时 GUI 线程狂刷 → CPU 争抢 → Pipeline 线程
-    //   被调度延迟 → 环形缓冲供数不及 → 120ms 秒空 → 音频卡住（用户报"拖窗就卡"）。
-    //   QMediaPlayer 路径没这问题是因为 FFmpeg 后端默认缓冲 ~5s。1500ms 兜住长时间拖动，
-    //   延迟增加 ~1.4s（用户无感，比卡住好）。
-    static constexpr int kSinkBufferMs = 1500;    ///< sink 内部缓冲（暂停尾巴/延迟）
+    // sink 内部缓冲 = WASAPI 客户端缓冲。seek 时旧音频（预填在 WASAPI 缓冲里）会继续播
+    // 到缓冲排空才换新落点，所以这个值直接决定"拖进度条后旧音频续播多久"。
+    // ⚠ 早期 1500ms：当时解码在主线程，GUI 拖标题栏争抢 CPU 会让解码延迟，ring 供数不及，
+    //   大缓冲兜底防卡（用户报"拖窗就卡"）。现在解码在后台管线线程，真正的防卡靠 kRingSeconds=2s
+    //   ring（2 秒级缓冲），sink 缓冲只是最后一级。60ms 足够让 sink 拉流不欠载，又让 seek 后
+    //   旧 WASAPI 缓冲最多续播 ~60ms（人耳基本无感）；120ms 时代会卡是因为当时 ring 也小，
+    //   如今 ring=2s，再压 sink 缓冲不会重蹈覆辙。
+    // ⚠ 末级缓冲不能太小：主窗口拖动/缩放（WM_MOVE 洪水 + QML 重绘）时系统调度抖动
+    //   会让 WASAPI 拉流线程延迟 >60ms，缓冲 60ms 会欠载（用户"疯狂移动播放卡顿"）。
+    //   seek 实时性不受影响：重建 sink 开**全新 WASAPI 客户端**，旧客户端缓冲被丢弃，
+    //   旧音频不会续播。250ms 抗 UI 抖动，又足够小不至于听感滞后。
+    static constexpr int kSinkBufferMs = 250;     ///< sink 内部缓冲（seek 冲刷量 / 末级防欠载）
     static constexpr int kTailMs = 700;           ///< 曲尾留给混响衰减的静音
 };
 

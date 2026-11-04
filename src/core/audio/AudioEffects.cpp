@@ -543,6 +543,12 @@ void AudioEffects::process(float *data, int frameCount)
 
 void AudioEffects::reset()
 {
+    // ⚠ 头文件线程模型约定：process()/reset()/setSampleRate() 可能被后台音频线程调用，
+    //   UI 主线程的 setter（改 EQ/混响预设）也在同一把锁下改 m_combBuffers/m_allPassBuffers。
+    //   这里若不锁，主线程 setReverbPreset→updateReverbParams()（clear+append 重分配内层
+    //   QVector）会与后台线程的 reset()（buf.fill）并发 → 内层 data 指针悬空 → 堆损坏
+    //   （--test-fx-seek 30 连拖实测：AudioEffects::process 崩在 m_allPassBuffers[a][idx]）。
+    QMutexLocker lk(&m_mtx);
     for (auto &b : m_eqBands) b.reset();
     for (auto &b : m_eqBandsR) b.reset();
     for (auto &buf : m_combBuffers) buf.fill(0.0f);

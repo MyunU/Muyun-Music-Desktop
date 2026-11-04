@@ -1835,8 +1835,9 @@ Window {
                             if (settings.lxLoading) { notify("音源加载中，请稍候…"); return }
                             if (!srcRow.isCurrent) {
                                 settings.setActiveLxSource(srcRow.modelData.id)
-                                notify(settings.lxLoading ? "正在加载音源：" + srcRow.modelData.name
-                                                          : "已切换音源：" + srcRow.modelData.name)
+                                // 切换是异步的：这里只提示"加载中"，成功/失败由 C++ 侧
+                                // onLxScriptLoadFinished 发 message 反馈（用户：成败无下文）。
+                                notify("正在加载音源：" + srcRow.modelData.name)
                             }
                             sourceDrawer.close()
                         }

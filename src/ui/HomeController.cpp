@@ -213,28 +213,44 @@ void HomeController::fetchHomeNetwork(const QString &target, bool allowOverwrite
         HomeData d;
         d.fetchedAt = QDateTime::currentMSecsSinceEpoch();
 
-        // 推荐歌单
-        for (const auto &p : sdk->getRecommendPlaylists(target, 6))
+        // 推荐歌单 / 榜单列表并行（2 次 eapi 互不依赖）
+        auto recFuture = QtConcurrent::run([sdk, target]() {
+            return sdk->getRecommendPlaylists(target, 6);
+        });
+        auto topFuture = QtConcurrent::run([sdk, target]() {
+            return sdk->getToplists(target);
+        });
+        recFuture.waitForFinished();
+        topFuture.waitForFinished();
+        for (const auto &p : recFuture.result())
             d.recommend.append(p.toMap());
 
         // 热门排行榜：只显示前 12 个榜单卡片（不足 12 有几个显几个），全部带预览歌。
-        // 串行拉取（want=3 走 n=10 快速路径，12 个串行很快；曾试并行 blockingMapped
-        // 但结果回写不可靠导致预览全空，故回退串行）。
-        QVector<ToplistInfo> toplists = sdk->getToplists(target);
+        // ⚠ 并行拉预览：12 个榜单串行（每个 1~2 次网络）是首页冷启动"打开很慢"的
+        //   主因（用户反馈小芸首页/歌单加载慢）。mapped 返回**有序** results()，
+        //   回写可靠（旧 blockingMapped 因共享回写丢预览）。want=3 走 n=10 快速路径，
+        //   风控触发率低；个别被拦走网页兜底，互不拖累。
+        QVector<ToplistInfo> toplists = topFuture.result();
         if (toplists.size() > kMaxToplistCards)
             toplists.resize(kMaxToplistCards);
-        for (const auto &t : toplists) {
-            QVariantMap item = t.toMap();
-            const SearchResult r = sdk->getToplist(target, t.id, 1, 3);
-            QVariantList songs;
-            for (const auto &s : r.songs) {
-                songs.append(QVariantMap{
-                    {QStringLiteral("name"), s.name},
-                    {QStringLiteral("artist"), s.artist},
+        if (!toplists.isEmpty()) {
+            auto previews = QtConcurrent::mapped(
+                toplists, [sdk, target](const ToplistInfo &t) {
+                    QVariantMap item = t.toMap();
+                    const SearchResult r = sdk->getToplist(target, t.id, 1, 3);
+                    QVariantList songs;
+                    for (const auto &s : r.songs) {
+                        songs.append(QVariantMap{
+                            {QStringLiteral("name"), s.name},
+                            {QStringLiteral("artist"), s.artist},
+                        });
+                    }
+                    item[QStringLiteral("preview")] = songs;
+                    return item;
                 });
-            }
-            item[QStringLiteral("preview")] = songs;
-            d.toplists.append(item);
+            previews.waitForFinished();
+            const auto results = previews.results();
+            for (const auto &item : results) d.toplists.append(item);
         }
         return d;
     }));

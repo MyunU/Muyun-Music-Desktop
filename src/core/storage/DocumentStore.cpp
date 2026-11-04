@@ -8,6 +8,7 @@
 #include <QCoreApplication>
 #include <QProcess>
 #include <QDebug>
+#include <QFileInfo>
 
 namespace Muyun {
 
@@ -26,11 +27,20 @@ DocumentStore::DocumentStore(QObject *parent) : QObject(parent)
     QDir dir;
     dir.mkpath(m_rootPath + QStringLiteral("/store"));
     dir.mkpath(m_cacheDir);
+
+    // 后台写线程：序列化 + 写盘不占用调用线程（主线程）。
+    m_writeThread = new WriteThread(this);
+    m_writeThread->start();
 }
 
 DocumentStore::~DocumentStore()
 {
     flushAll();
+    if (m_writeThread) {
+        m_writeThread->stopAndDrain();
+        // WriteThread 是 QObject 子对象，随父析构；先停再析构避免悬挂
+        m_writeThread = nullptr;
+    }
 }
 
 DocumentStore *DocumentStore::instance()
@@ -123,8 +133,18 @@ void DocumentStore::write(const QString &docName, const QString &key, const QVar
 
 void DocumentStore::writeSync(const QString &docName, const QString &key, const QVariant &value)
 {
-    write(docName, key, value);
-    flush(docName);
+    ensureLoaded(docName);
+    QVariantMap snapshot;
+    {
+        QWriteLocker locker(&m_lock);
+        auto &entry = m_docs[docName];
+        entry.data.insert(key, value);
+        entry.dirty = false;
+        if (entry.timer) entry.timer->stop();
+        snapshot = entry.data;
+    }
+    // 同步语义：直接在当前线程序列化 + 写盘（自检/启动一次性使用，不走后台队列）
+    writeFile(docPath(docName), snapshot);
 }
 
 void DocumentStore::writeAll(const QString &docName, const QVariantMap &data)
@@ -182,15 +202,13 @@ void DocumentStore::flush(const QString &docName)
         if (it->timer) it->timer->stop();
     }
 
-    QJsonObject obj = QJsonObject::fromVariantMap(snapshot);
-    QJsonDocument doc(obj);
-    QFile f(docPath(docName));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        qWarning() << "DocumentStore: 无法写入文档" << docName;
-        return;
+    // 序列化 + 写盘移后台：主线程只在锁内拿快照（毫秒级），
+    // 大文档（收藏几千首）的 JSON 转换与磁盘 IO 不再卡 UI。
+    if (m_writeThread) {
+        m_writeThread->enqueue(docName, snapshot, docPath(docName));
+    } else {
+        writeFile(docPath(docName), snapshot);
     }
-    f.write(doc.toJson(QJsonDocument::Compact));
-    f.close();
 }
 
 void DocumentStore::flushAll()
@@ -201,6 +219,91 @@ void DocumentStore::flushAll()
         names = m_docs.keys();
     }
     for (const auto &n : names) flush(n);
+}
+
+void DocumentStore::flushAllSync()
+{
+    flushAll();
+    if (m_writeThread) m_writeThread->waitDrained();
+}
+
+// ---------------------------------------------------------------------------
+// 后台写线程
+// ---------------------------------------------------------------------------
+
+void DocumentStore::writeFile(const QString &path, const QVariantMap &snapshot)
+{
+    // 确保父目录存在（多实例/首次启动时可能被外部清掉）
+    const QString dir = QFileInfo(path).absolutePath();
+    if (!dir.isEmpty()) QDir().mkpath(dir);
+
+    QJsonObject obj = QJsonObject::fromVariantMap(snapshot);
+    QJsonDocument doc(obj);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        qWarning() << "DocumentStore: 无法写入文档" << QFileInfo(path).fileName();
+        return;
+    }
+    f.write(doc.toJson(QJsonDocument::Compact));
+    f.close();
+}
+
+void DocumentStore::WriteThread::enqueue(const QString &docName,
+                                         const QVariantMap &snapshot,
+                                         const QString &path)
+{
+    {
+        QMutexLocker lk(&m_mtx);
+        if (m_stop) return;
+        Job j;
+        j.docName = docName;
+        j.snapshot = snapshot;
+        j.path = path;
+        m_jobs.enqueue(j);
+        ++m_activeJobs;
+    }
+    m_cond.wakeOne();
+}
+
+bool DocumentStore::WriteThread::waitDrained(int ms)
+{
+    QMutexLocker lk(&m_mtx);
+    if (m_activeJobs <= 0) return true;
+    return m_drained.wait(&m_mtx, ms);
+}
+
+void DocumentStore::WriteThread::stopAndDrain()
+{
+    {
+        QMutexLocker lk(&m_mtx);
+        m_stop = true;
+    }
+    m_cond.wakeAll();
+    wait(5000);
+}
+
+void DocumentStore::WriteThread::run()
+{
+    forever {
+        Job j;
+        {
+            QMutexLocker lk(&m_mtx);
+            while (m_jobs.isEmpty() && !m_stop)
+                m_cond.wait(&m_mtx);
+            if (m_jobs.isEmpty()) {
+                if (m_stop) return;
+                continue;
+            }
+            j = m_jobs.dequeue();
+        }
+        writeFile(j.path, j.snapshot);
+        Q_UNUSED(j.docName)
+        {
+            QMutexLocker lk(&m_mtx);
+            --m_activeJobs;
+            if (m_activeJobs <= 0) m_drained.wakeAll();
+        }
+    }
 }
 
 void DocumentStore::openRootPath() const

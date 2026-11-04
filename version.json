@@ -1,8 +1,8 @@
 {
   "_comment": "更新提示用的版本清单。发布版：改 version/notes 与下面两个 url，并把同版本号的安装包传到 Releases。版本号规则：修 bug 末位 +1、加功能中间 +1、项目大改动首位 +1。",
-  "version": "1.4.1",
-  "pubDate": "2026-11-01",
-  "notes": "1.4.1 更新\n· 修复系统托盘右键菜单缺少「上一首/下一首」的问题\n· 修复最小化后从任务栏恢复时，窗口左上角出现系统标题栏的问题\n· 修复在某些设备上运行时，点击非主程序时顶部标题栏偶发显示为其他颜色的问题",
-  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v1.4.1",
-  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v1.4.1/MuyunMusic-1.4.1.exe"
+  "version": "2.0.0",
+  "pubDate": "2026-11-04",
+  "notes": "2.0.0 更新\n· 新增：首页推荐与榜单改为多线程并行加载，网易歌单详情增加网页兜底，首页与歌单打开明显更快\n· 新增：收藏、歌单等数据改为后台异步保存，连续点击收藏或整理歌单不再卡顿\n· 修复：歌词需手动点击「点击加载歌词」的问题，连续切歌、暂停恢复后歌词自动出现\n· 修复：播放中拖动进度条跳转不实时的问题\n· 修复：最小化后从任务栏恢复时窗口左上角偶发出现系统标题栏、主界面抖动的问题\n· 修复：切换音源后加载结果无反馈、偶发卡住的问题\n· 修复：播放条加载圈与播放图标交替闪现的问题\n· 修复：连续调节音效参数偶发崩溃的问题",
+  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v2.0.0",
+  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v2.0.0/MuyunMusic-2.0.0.exe"
 }

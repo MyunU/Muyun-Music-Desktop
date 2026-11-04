@@ -1,6 +1,7 @@
 #include "Backdrop.h"
 #include "WindowHwnd.h"
 
+#include <QDateTime>
 #include <QGuiApplication>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -48,6 +49,7 @@ constexpr int kBackdropAcrylic = 3;   ///< DWMSBT_TRANSIENTWINDOW：亚克力（
 constexpr int kCornerRound     = 2;   ///< DWMWCP_ROUND
 constexpr int kCornerDoNotRound = 1;  ///< DWMWCP_DONOTROUND
 constexpr int kNoRender        = 1;   ///< DWMNCRP_DISABLED=1：DWM **不**画非客户区（标题栏/按钮/描边）
+constexpr int kRenderEnabled   = 2;   ///< DWMNCRP_ENABLED=2：DWM 按系统窗口规则渲染非客户区
 
 /// DPI 感知枚举名（诊断打印用）。GetProcessDpiAwareness/GetWindowDpiAwareness 都返回这套值。
 const char *dpiAwareName(int a)
@@ -210,15 +212,53 @@ Backdrop::Backdrop(QObject *parent) : QObject(parent)
     m_moveTimer = new QTimer(this);
     m_moveTimer->setSingleShot(true);
     m_moveTimer->setInterval(120);
+    // 移动/缩放结束：完整销毁重建（修"拖完顶框颜色切不回去"）
     connect(m_moveTimer, &QTimer::timeout, this, &Backdrop::reassertBackdrop);
-    // 焦点切换结束防抖：失焦/回焦后延迟重挂一次亚克力，逼 DWM 按新焦点状态重新采样。
-    // 与"拖完顶框颜色切不回去"同族（reassertBackdrop 原本只挂 WM_MOVE/EXITSIZEMOVE），
-    // 2026-11-01 用户报 51/52 后把同一通路也接到 WM_ACTIVATE/WM_NCACTIVATE 上。
-    // 150ms 让 DWM 先把焦点状态/失焦着色画完再重采样，避免采样到过渡中间态。
-    m_focusTimer = new QTimer(this);
-    m_focusTimer->setSingleShot(true);
-    m_focusTimer->setInterval(150);
-    connect(m_focusTimer, &QTimer::timeout, this, &Backdrop::reassertBackdrop);
+    // 最小化→恢复后的焦点事件只合并到这一个单发定时器。到点做一次非几何表面清理，
+    // 不再通过改变窗口尺寸迫使 DWM 重建，避免 QML 跟随临时尺寸产生抖动。
+    m_focusSurfaceTimer = new QTimer(this);
+    m_focusSurfaceTimer->setSingleShot(true);
+    m_focusSurfaceTimer->setInterval(300);
+    connect(m_focusSurfaceTimer, &QTimer::timeout, this, [this]() {
+        const bool dbg = !qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG");
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (!m_restoreSurfaceWatchUntilMs || now > m_restoreSurfaceWatchUntilMs) {
+            if (dbg) qInfo("[bd] focusSurface skip=expired t=%lld until=%lld", now,
+                           m_restoreSurfaceWatchUntilMs);
+            return;
+        }
+        // 恢复归一化仍在改几何时等它结束，避免在同一轮恢复里交错刷新表面。
+        if (m_restoreGuard) {
+            if (dbg) qInfo("[bd] focusSurface retry=guard t=%lld", now);
+            m_focusSurfaceTimer->start(160);
+            return;
+        }
+        // 窗口还在图标位置时不碰 DWM 表面，等系统真正完成还原后再执行一次。
+        HWND hwnd = hwndWithoutCreating(m_window);
+        if (hwnd && IsIconic(hwnd)) {
+            if (dbg) qInfo("[bd] focusSurface retry=iconic t=%lld", now);
+            m_focusSurfaceTimer->start(160);
+            return;
+        }
+        const LONG_PTR style = hwnd ? GetWindowLongPtr(hwnd, GWL_STYLE) : 0;
+        if (dbg)
+            qInfo("[bd] focusSurface fire t=%lld hold=%d guard=%d iconic=%d zoom=%d style=%#lx",
+                  static_cast<long long>(now), m_restoreBackdropHold ? 1 : 0,
+                  m_restoreGuard ? 1 : 0, hwnd && IsIconic(hwnd) ? 1 : 0,
+                  hwnd && IsZoomed(hwnd) ? 1 : 0, static_cast<unsigned long>(style));
+        forceSurfaceRebuild();
+    });
+    m_deferredNcTimer = new QTimer(this);
+    m_deferredNcTimer->setSingleShot(true);
+    connect(m_deferredNcTimer, &QTimer::timeout,
+            this, &Backdrop::flushDeferredNcActivate);
+    // applyToWindow() 首次完成时可能还没有收到可用的 WM_NCACTIVATE。稍等一轮显示/渲染
+    // 稳定后主动合成焦点外观，避免首启必须缩小恢复一次才出现正确的亚克力着色。
+    m_initialFocusTimer = new QTimer(this);
+    m_initialFocusTimer->setSingleShot(true);
+    m_initialFocusTimer->setInterval(280);
+    connect(m_initialFocusTimer, &QTimer::timeout,
+            this, &Backdrop::composeInitialFocusAppearance);
     // 常驻样式守护（默认停，applyToWindow 里按玻璃开关启停）。低频 500ms 复查：健康态
     // 每拍只一次 GetWindowLongPtr，开销可忽略；只有发现 WS_CAPTION 被带回才做重活。
     m_guardTimer = new QTimer(this);
@@ -293,6 +333,10 @@ void Backdrop::attach(QWindow *window)
     if (m_window == window && m_applied == m_enabled) return;
     m_window = window;
     m_applied = false;
+    m_initialFocusComposed = false;
+    m_deferredNcValid = false;
+    if (m_deferredNcTimer) m_deferredNcTimer->stop();
+    if (m_initialFocusTimer) m_initialFocusTimer->stop();
     if (m_window) {
         // 窗口若还没落 HWND（未显示），等第一次可见再挂
         QObject::connect(m_window, &QWindow::visibleChanged, this,
@@ -371,8 +415,9 @@ void Backdrop::reassertBackdrop()
         //   实测白框消失；applyToWindow 直接设 Acrylic 从不触发）。backdrop 保持 applyToWindow
         //   已设好的 Acrylic 即可，DWM 不会经过 NONE 态去重画标题栏。拖动（非恢复过渡）照旧
         //   走完整 NONE→Acrylic，修"拖完顶框颜色切不回去"。
-        if (!m_restoreBackdropHold) {
-            // 先归零再设亚克力：有些 DWM 版本对"同值重设"不重画，必须先 NONE 再 Acrylic。
+        // 恢复过渡期间绝不经过 NONE 中间态，否则 DWM 会在图标坐标把系统标题栏
+        // 重新合成进窗口表面。其余时机保持完整的 NONE→Acrylic 重采样。
+        if (!m_restoreBackdropHold && hasSafeDwmGeometry()) {
             int type = 0;                               // DWMSBT_NONE
             DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type));
             type = kBackdropAcrylic;
@@ -387,7 +432,7 @@ void Backdrop::reassertBackdrop()
         //   抓不到、WindowFromPoint 命中的是桌面），所以之前查 DWM/样式位全都白费。最小化
         //   期间把扩展帧归零，等恢复稳定后再重挂 -1（该操作在正常位置安全，单独实测不复发）。
         MARGINS mg{0, 0, 0, 0};
-        if (!IsIconic(hwnd)) {
+        if (hasSafeDwmGeometry()) {
             mg = {-1, -1, -1, -1};
         }
         DwmExtendFrameIntoClientArea(hwnd, &mg);
@@ -543,91 +588,190 @@ void Backdrop::normalizeAfterRestore()
                              m_normalRect.width(), m_normalRect.height(),
                              SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE
                                  | SWP_NOOWNERZORDER);
-            } else {
-                // 几何一致时也要 FRAMECHANGED：DWM 可能已按错空间重建过框，重算一次即可清掉
-                SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
-                                 | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
         }
     }
-
-    // ---- 2) 剥标准帧样式 + 压回 DWM 非客户区属性 ----
-    stripStandardFrame();
-
-    // ---- 3) 重挂亚克力，整窗重合成，丢掉可能残留的标题栏/描边像素 ----
-    reassertBackdrop();
 #endif
 }
 
-void Backdrop::forceFrameRecalc()
+void Backdrop::cleanNonClientFrame()
 {
 #ifdef Q_OS_WIN
-    // 只对"已稳定恢复正常态"的窗口动手：最小化/全屏期间几何归系统管，强行 FRAMECHANGED
-    // 会把帧重算到错误坐标（这正是白框的来源），必须等窗口回到正常位置且不再动。最大化
-    // 路径实测不复现白框，直接跳过（也不该在最大化态做几何修正）。
-    if (!m_window || !m_enabled) return;
+    if (!m_window) return;
     HWND hwnd = hwndWithoutCreating(m_window);
     if (!hwnd) return;
-    if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
-    if (m_window->visibility() == QWindow::FullScreen) return;
-
-    // 先剥样式（若 shell 恢复把 WS_CAPTION/THICKFRAME 带回来了），再做一次"无标题栏"的
-    // 非客户区重算（SWP_FRAMECHANGED）。这是对 SW_RESTORE 恢复路径最有效、且不破坏客户区
-    // 几何的清白框手段；任务栏的 SC_RESTORE 路径烤得更深（只有真实几何变化才清得掉），
-    // 但那条路径已由"最小化带激活"（FramelessWindow::minimizeWindow 用 SW_SHOWMINIMIZED）
-    // 从根上防住，不会走到这里。这里只作兜底。
-    stripStandardFrame();
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
-                     | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    RedrawWindow(hwnd, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
-        qInfo("[bd] forceFrameRecalc after restore");
+    // 最小化（图标位置）时窗口处于系统托管的显示态，别在这时改样式/刷 frame
+    // （等恢复路径的 normalizeAfterRestore + heal 再管）。
+    if (IsIconic(hwnd)) return;
+    // shell 在最小化→恢复/激活切换时会把 NCRENDERING 策略重置回默认 ENABLED，
+    // DWM 就按"标准窗"重画系统标题栏（左上角三连钮）与 1px 描边。这里压回玻璃态。
+    int ncr = kNoRender;
+    DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncr, sizeof(ncr));
+    DWORD borderNone = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderNone, sizeof(borderNone));
+    // 剥掉会被系统带回的 WS_CAPTION/WS_THICKFRAME（及必须配 CAPTION 的 SYSMENU/BOX），
+    // 并强制保持 WS_POPUP；发现脏才 SetWindowPos(SWP_FRAMECHANGED) 重算非客户区。
+    const LONG_PTR kStdBits = WS_CAPTION | WS_THICKFRAME
+                            | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    if ((style & kStdBits) || (style & WS_POPUP) == 0) {
+        SetWindowLongPtr(hwnd, GWL_STYLE, (style & ~kStdBits) | WS_POPUP);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                         | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
 #endif
+}
+
+bool Backdrop::hasSafeDwmGeometry() const
+{
+#ifdef Q_OS_WIN
+    if (!m_window) return false;
+    HWND hwnd = hwndWithoutCreating(m_window);
+    if (!hwnd || IsIconic(hwnd)) return false;
+
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    const int width = wr.right - wr.left;
+    const int height = wr.bottom - wr.top;
+    if (width < 50 || height < 50) return false;
+
+    // Windows 在最小化/恢复交界处会短暂返回图标坐标（常见 -32000/-25600），
+    // 此时 IsIconic 可能已经先变为 false，绝不能把这种矩形交给 DWM 做激活合成。
+    if (wr.left <= -30000 || wr.top <= -30000) return false;
+
+    // 归一化多拍期间还要求窗口已经回到缓存的正常矩形附近。最大化矩形的尺寸天然
+    // 大于窗口态基准，不做这项比较。
+    if (m_restoreGuard && !IsZoomed(hwnd)
+        && m_window->visibility() != QWindow::FullScreen
+        && !m_normalRect.isNull()
+        && m_normalRect.width() > 100 && m_normalRect.height() > 100) {
+        static constexpr int kGeometryTolerance = 8;
+        if (qAbs(width - m_normalRect.width()) > kGeometryTolerance
+            || qAbs(height - m_normalRect.height()) > kGeometryTolerance
+            || qAbs(static_cast<int>(wr.left) - m_normalRect.x()) > kGeometryTolerance
+            || qAbs(static_cast<int>(wr.top) - m_normalRect.y()) > kGeometryTolerance) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+qintptr Backdrop::applyNcActivateDefault(bool active, qintptr lParam)
+{
+#ifdef Q_OS_WIN
+    if (!m_window || !m_enabled || !hasSafeDwmGeometry()) return TRUE;
+    HWND hwnd = hwndWithoutCreating(m_window);
+    if (!hwnd) return TRUE;
+
+    // DWM 只有在该消息处理期间看到 NCRENDERING=ENABLED 才更新焦点外观；扩展帧先收零，
+    // 防止这次默认处理按标准窗在错误位置合成非客户区。处理完立即压回玻璃态。
+    MARGINS zero{0, 0, 0, 0};
+    DwmExtendFrameIntoClientArea(hwnd, &zero);
+    int ncrEnabled = kRenderEnabled;
+    DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncrEnabled, sizeof(ncrEnabled));
+    const qintptr defResult =
+        DefWindowProcW(hwnd, WM_NCACTIVATE, active ? TRUE : FALSE, static_cast<LPARAM>(lParam));
+    cleanNonClientFrame();
+    return defResult;
+#else
+    Q_UNUSED(active)
+    Q_UNUSED(lParam)
+    return TRUE;
+#endif
+}
+
+void Backdrop::scheduleDeferredNcActivate(int delayMs)
+{
+    if (!m_window || !m_deferredNcValid || !m_deferredNcTimer) return;
+    // 最小化态没有安全几何可补放；等 SIZE_RESTORED/MAXIMIZED 的恢复调度重新启动。
+    if (m_minimizedPending || IsIconic(hwndWithoutCreating(m_window))) return;
+    if (!m_deferredNcTimer->isActive()) m_deferredNcTimer->start(delayMs);
+}
+
+void Backdrop::flushDeferredNcActivate()
+{
+    if (!m_deferredNcValid || !m_window || !m_enabled) return;
+    if (m_restoreGuard || !hasSafeDwmGeometry()) {
+        scheduleDeferredNcActivate(160);
+        return;
+    }
+
+    const bool active = m_deferredNcActive;
+    const qintptr lParam = m_deferredNcLParam;
+    m_deferredNcValid = false;
+    const qintptr defResult = applyNcActivateDefault(active, lParam);
+    if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG")) {
+        RECT wr{};
+        HWND hwnd = hwndWithoutCreating(m_window);
+        if (hwnd) GetWindowRect(hwnd, &wr);
+        qInfo("[bd] ncactivate replay active=%d lparam=%lld result=%lld win=%ld,%ld %ldx%ld",
+              active ? 1 : 0, static_cast<long long>(lParam),
+              static_cast<long long>(defResult), wr.left, wr.top,
+              wr.right - wr.left, wr.bottom - wr.top);
+    }
+}
+
+void Backdrop::composeInitialFocusAppearance()
+{
+    if (m_initialFocusComposed || !m_window || !m_enabled || !m_window->isVisible()) return;
+    if (m_restoreGuard || !hasSafeDwmGeometry()) {
+        m_initialFocusTimer->start(180);
+        return;
+    }
+
+    HWND hwnd = hwndWithoutCreating(m_window);
+    if (!hwnd) {
+        m_initialFocusTimer->start(180);
+        return;
+    }
+    const bool active = GetForegroundWindow() == hwnd;
+    const qintptr defResult = applyNcActivateDefault(active, 0);
+    m_initialFocusComposed = true;
+    if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG")) {
+        RECT wr{};
+        GetWindowRect(hwnd, &wr);
+        qInfo("[bd] initial focus compose active=%d result=%lld win=%ld,%ld %ldx%ld",
+              active ? 1 : 0, static_cast<long long>(defResult), wr.left, wr.top,
+              wr.right - wr.left, wr.bottom - wr.top);
+    }
 }
 
 void Backdrop::forceSurfaceRebuild()
 {
 #ifdef Q_OS_WIN
-    // 只对"已稳定恢复正常态"的窗口动手（同 forceFrameRecalc 的门槛）：
-    // 最小化/全屏期间几何归系统管，强行动尺寸会把帧重算到错误坐标。
-    if (!m_window || !m_enabled) return;
+    const bool dbg = !qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG");
+    if (!m_window || !m_enabled) {
+        if (dbg) qInfo("[bd] forceSurfaceRebuild skip=disabled");
+        return;
+    }
     HWND hwnd = hwndWithoutCreating(m_window);
-    if (!hwnd) return;
-    if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
-    if (m_window->visibility() == QWindow::FullScreen) return;
+    if (!hwnd) {
+        if (dbg) qInfo("[bd] forceSurfaceRebuild skip=no-hwnd");
+        return;
+    }
+    if (IsIconic(hwnd)) {
+        if (dbg)
+            qInfo("[bd] forceSurfaceRebuild skip=iconic");
+        return;
+    }
+    if (m_window->visibility() == QWindow::FullScreen) {
+        if (dbg) qInfo("[bd] forceSurfaceRebuild skip=fullscreen");
+        return;
+    }
 
-    RECT cur{};
-    if (!GetWindowRect(hwnd, &cur)) return;
-    const int w = cur.right - cur.left;
-    const int h = cur.bottom - cur.top;
-    if (w < 50 || h < 50) return;
-
-    // ⚠ 根因（2026-11-01 实测锁定）：DWM 把系统标题栏持久烤进窗口扩展帧表面后，
-    //   剥样式/FRAMECHANGED/重挂亚克力全部清不掉，只有真实几何变化才强制 DWM 重建
-    //   整个窗口表面。这里 nudge +1px 再回。
-    //   ⚠ 两个 SetWindowPos 不能背靠背：DWM 会把"先 +1 再回正"合并成净变化 0，
-    //   不重建表面（实测：应用内背靠背无效，外部隔 150ms 才有效）。所以拆成两拍，
-    //   第一拍 +1，第二拍延时 150ms 后回正，让 DWM 有时间按 +1 尺寸重建一次表面。
-    //   ⚠ 期间临时置 m_restoreGuard，防止 +1 尺寸被写回 m_normalRect 污染下次恢复基准。
-    const bool savedGuard = m_restoreGuard;
-    m_restoreGuard = true;
-    SetWindowPos(hwnd, nullptr, cur.left, cur.top, w + 1, h + 1,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    QTimer::singleShot(150, this, [this, hwnd, x = cur.left, y = cur.top, w, h, savedGuard]() {
-        SetWindowPos(hwnd, nullptr, x, y, w, h,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        m_restoreGuard = savedGuard;
-        RedrawWindow(hwnd, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        DwmFlush();
-        if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
-            qInfo("[bd] forceSurfaceRebuild nudge back %dx%d", w, h);
-    });
-    if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
-        qInfo("[bd] forceSurfaceRebuild nudge %dx%d -> %dx%d", w, h, w + 1, h + 1);
+    // 先把样式与 DWM 非客户区策略压回玻璃态，再要求 DWM 重算非客户区并重绘。
+    // 整个过程只发 SWP_NOMOVE | SWP_NOSIZE，不碰窗口几何或 WS_MAXIMIZE。
+    cleanNonClientFrame();
+    DwmFlush();
+    RedrawWindow(hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    DwmFlush();
+    if (dbg)
+        qInfo("[bd] forceSurfaceRebuild refresh max=%d", IsZoomed(hwnd) ? 1 : 0);
 #endif
 }
 
@@ -656,15 +800,28 @@ void Backdrop::applyToWindow()
         if (HWND h = hwndWithoutCreating(m_window)) suppressSystemFrame(h);
         if (m_enabled) s_glassActive = true;
         if (m_guardTimer) m_guardTimer->stop();   // 全屏样式归 Qt，守护让路
+        if (m_initialFocusTimer) m_initialFocusTimer->stop();
+        if (m_deferredNcTimer) m_deferredNcTimer->stop();
+        m_deferredNcValid = false;
         return;
     }
     HWND hwnd = hwndWithoutCreating(m_window);
     if (!hwnd) return;
     m_applied = false;
+    // 初始化/刷新"最近稳定最大化态"缓存。最小化期间样式位可能已被系统清掉，
+    // 不能用它覆盖最小化前记录的真实来源状态。
+    if (!IsIconic(hwnd)) {
+        const LONG_PTR stableStyle = GetWindowLongPtr(hwnd, GWL_STYLE);
+        m_lastMaximized = IsZoomed(hwnd) || (stableStyle & WS_MAXIMIZE) != 0;
+    }
 
     if (!m_enabled || !available()) {
         s_glassActive = false;
         if (m_guardTimer) m_guardTimer->stop();   // 玻璃关了就停守护
+        if (m_initialFocusTimer) m_initialFocusTimer->stop();
+        if (m_deferredNcTimer) m_deferredNcTimer->stop();
+        m_initialFocusComposed = false;
+        m_deferredNcValid = false;
         resetWindowStyles();
         return;
     }
@@ -859,6 +1016,10 @@ void Backdrop::applyToWindow()
     // 玻璃已生效：开常驻样式守护，兜底覆盖"恢复自愈(4s)结束之后 WS_CAPTION 才被带回"
     // 的用户机场景。停表逻辑见上（全屏/关玻璃两处）。
     if (m_guardTimer) m_guardTimer->start();
+    // 首次显示未必会先收到可用的 WM_NCACTIVATE。显示/渲染稳定后主动补一次焦点合成，
+    // 否则用户必须缩小再恢复窗口，DWM 才会按真实焦点状态重着色亚克力。
+    if (!m_initialFocusComposed && m_initialFocusTimer && !m_initialFocusTimer->isActive())
+        m_initialFocusTimer->start();
     dumpState("apply-out");
 #endif
 }
@@ -866,6 +1027,10 @@ void Backdrop::applyToWindow()
 void Backdrop::resetWindowStyles()
 {
 #ifdef Q_OS_WIN
+    if (m_initialFocusTimer) m_initialFocusTimer->stop();
+    if (m_deferredNcTimer) m_deferredNcTimer->stop();
+    m_initialFocusComposed = false;
+    m_deferredNcValid = false;
     if (!m_window || !m_window->isVisible()) return;
     HWND hwnd = hwndWithoutCreating(m_window);
     if (!hwnd) return;
@@ -942,19 +1107,92 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
     // 平时 applyToWindow() 里用 DWMWA_BORDER_COLOR=COLOR_NONE 关掉了那圈 1px 描边，
     // 但点击别的程序（本窗失活）时 DWM 会重新按系统"非活动描边色"画一圈（浅色主题
     // 下就是白条，用户报的"点其它程序时窗口边缘出现白色边框条纹"）。激活/失活各重写
-    // 一次"无描边"，并把整窗（含 frame）标脏，让可能残留的旧描边像素被重画掉。
+    // 一次"无描边"。⚠ 这里**绝不能吞掉** WM_NCACTIVATE 的系统默认处理：DWM 对
+    // Acrylic backdrop 的失焦/回焦重着色（非活动窗口整体变亮/降饱和）由系统默认激活
+    // 处理驱动。**不能吞掉**：必须让 DefWindowProc 跑默认激活处理，DWM 才能拿到激活
+    // 状态变化并重着色亚克力（否则用户报"点程序外不变色、点回来也没动静"）。下面在
+    // 同一消息内显式调 DefWindowProc 后立即补压 NCRENDERING，既保住默认处理又堵住回潮。
+    // 标题栏/描边由上面的样式守护（每消息剥 WS_CAPTION/WS_THICKFRAME）与下面的
+    // NCRENDERING=DISABLED 兜底；客户区重绘由下面的亚克力重挂负责。
     if (m->message == WM_NCACTIVATE) {
+        const bool active = m->wParam != FALSE;
+        const qintptr lParam = m->lParam;
+        const bool dbg = !qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG");
+        // m_restoreBackdropHold 持续 5s，不能直接拿它判断几何是否安全：稳定后的普通
+        // 失焦/回焦也必须及时放行，否则亚克力焦点着色会停在旧状态。真正的安全门槛
+        // 是窗口已离开图标坐标，且恢复归一化没有停在异常矩形上。
+        const bool geometrySafe = hasSafeDwmGeometry() && !m_minimizedPending;
+        RECT beginWin{}, beginClient{};
+        GetWindowRect(hwnd, &beginWin);
+        GetClientRect(hwnd, &beginClient);
+        const QRect beginQt = m_window->geometry();
+        if (dbg)
+            qInfo("[bd] ncactivate begin active=%d lparam=%lld safe=%d"
+                  " hold=%d pending=%d guard=%d iconic=%d"
+                  " win=%ld,%ld %ldx%ld client=%ldx%ld qt=%d,%d %dx%d normal=%d,%d %dx%d",
+                  active ? 1 : 0, static_cast<long long>(lParam), geometrySafe ? 1 : 0,
+                  m_restoreBackdropHold ? 1 : 0, m_minimizedPending ? 1 : 0,
+                  m_restoreGuard ? 1 : 0, IsIconic(hwnd) ? 1 : 0,
+                  beginWin.left, beginWin.top, beginWin.right - beginWin.left,
+                  beginWin.bottom - beginWin.top, beginClient.right - beginClient.left,
+                  beginClient.bottom - beginClient.top, beginQt.x(), beginQt.y(),
+                  beginQt.width(), beginQt.height(), m_normalRect.x(), m_normalRect.y(),
+                  m_normalRect.width(), m_normalRect.height());
         DWORD borderNone = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderNone, sizeof(borderNone));
-        // 激活/失活时 DWM 会重画非活动标题栏与描边，这里再压一次 NCRENDERING=DISABLED。
         int ncr = kNoRender;
         DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncr, sizeof(ncr));
-        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-        // 51：失焦/回焦后延迟重挂亚克力。DWM 的 Acrylic backdrop 在焦点切换时有时不按新
-        // 状态重新采样，顶栏整条停在旧底色（失焦变其它颜色）；WM_NCACTIVATE 只压描边 +
-        // NCRENDERING 不够（不碰亚克力），这里补一发重挂让 DWM 重新采样。护栏见
-        // reassertBackdrop（m_restoreBackdropHold 挡住最小化→恢复过渡期，防 50 标题栏回潮）。
-        if (m_focusTimer) m_focusTimer->start();
+        qintptr defResult = TRUE;
+        if (geometrySafe) {
+            // 当前消息的几何已经可信：旧缓存必然过期，直接丢弃，按本次真实状态同步
+            // 放行。applyNcActivateDefault 不经过 nativeEventFilter，避免递归。
+            if (m_deferredNcTimer) m_deferredNcTimer->stop();
+            m_deferredNcValid = false;
+            defResult = applyNcActivateDefault(active, lParam);
+            // 恢复观察窗内晚到的焦点事件并入同一发非几何表面清理。lParam==-1 表示本次
+            // 最小化不改激活态，不启动清理。
+            const qint64 focusNow = QDateTime::currentMSecsSinceEpoch();
+            if (lParam != -1 && m_restoreSurfaceWatchUntilMs > focusNow) {
+                m_focusSurfaceTimer->start();
+                if (dbg)
+                    qInfo("[bd] focusSurface arm msg=ncactivate t=%lld remain=%lld"
+                          " hold=%d guard=%d",
+                          static_cast<long long>(focusNow),
+                          static_cast<long long>(m_restoreSurfaceWatchUntilMs - focusNow),
+                          m_restoreBackdropHold ? 1 : 0, m_restoreGuard ? 1 : 0);
+            }
+        } else {
+            // 窗口仍在任务栏图标坐标，但 IsIconic 已提前变成 false。此时交给
+            // DefWindowProc 会在错误坐标合成系统标题栏。只缓存最后一次真实激活状态，
+            // 等 SIZE_RESTORED/MAXIMIZED 后的几何安全窗口再补放一次。lParam==-1 不改
+            // 激活态，不需要缓存。
+            if (lParam != -1) {
+                m_deferredNcActive = active;
+                m_deferredNcLParam = lParam;
+                m_deferredNcValid = true;
+                if (dbg)
+                    qInfo("[bd] ncactivate defer active=%d win=%ld,%ld %ldx%ld",
+                          active ? 1 : 0, beginWin.left, beginWin.top,
+                          beginWin.right - beginWin.left, beginWin.bottom - beginWin.top);
+            }
+            cleanNonClientFrame();
+        }
+        if (dbg) {
+            RECT endWin{}, endClient{};
+            GetWindowRect(hwnd, &endWin);
+            GetClientRect(hwnd, &endClient);
+            const QRect endQt = m_window->geometry();
+            qInfo("[bd] ncactivate done active=%d safe=%d deferred=%d win=%ld,%ld %ldx%ld"
+                  " client=%ldx%ld qt=%d,%d %dx%d normal=%d,%d %dx%d",
+                  active ? 1 : 0, geometrySafe ? 1 : 0, m_deferredNcValid ? 1 : 0,
+                  endWin.left, endWin.top, endWin.right - endWin.left,
+                  endWin.bottom - endWin.top, endClient.right - endClient.left,
+                  endClient.bottom - endClient.top, endQt.x(), endQt.y(),
+                  endQt.width(), endQt.height(), m_normalRect.x(), m_normalRect.y(),
+                  m_normalRect.width(), m_normalRect.height());
+        }
+        if (result) *result = defResult;
+        return true;
     }
     // ---- 任务栏点击/系统命令：还原路径诊断 ----
     // 任务栏按钮恢复走 WM_SYSCOMMAND(SC_RESTORE) 或系统内部 SetWindowPlacement，与
@@ -972,8 +1210,18 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
         qInfo("[bd] showwindow shown=%d cmd=%d", static_cast<int>(m->wParam),
               static_cast<int>(m->lParam));
     }
+    if (m->message == WM_SHOWWINDOW && m->wParam && m_enabled && !m_initialFocusComposed
+        && m_initialFocusTimer && !m_initialFocusTimer->isActive()) {
+        m_initialFocusTimer->start();
+    }
     if (m->message == WM_ACTIVATE && !qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG")) {
-        qInfo("[bd] activate state=%d", static_cast<int>(LOWORD(m->wParam)));
+        const LONG_PTR st = GetWindowLongPtr(hwnd, GWL_STYLE);
+        qInfo("[bd] activate state=%d t=%lld hold=%d guard=%d iconic=%d zoom=%d style=%#lx",
+              static_cast<int>(LOWORD(m->wParam)),
+              static_cast<long long>(QDateTime::currentMSecsSinceEpoch()),
+              m_restoreBackdropHold ? 1 : 0, m_restoreGuard ? 1 : 0,
+              IsIconic(hwnd) ? 1 : 0, IsZoomed(hwnd) ? 1 : 0,
+              static_cast<unsigned long>(st));
     }
     // 激活/失活时 DWM 会重画非客户区（标题栏/描边）。用户机器点回主窗（激活）时标题栏
     // 可能被 DWM 重新画上来，所以激活也开一段持续自愈兜底（不只靠恢复那一拍）。
@@ -981,11 +1229,17 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
         && m_window->visibility() != QWindow::FullScreen) {
         startHealTimer();
     }
-    // 52：失焦→回焦切换时亚克力有时不重新采样，主程序渐变不恢复（间歇、非必现）。
-    // 激活时也补一发重挂（上面 WM_NCACTIVATE 已覆盖失活方向，这里覆盖回焦方向）；
-    // 与 51 同族，共用 m_focusTimer 防抖，WM_ACTIVATE/WM_NCACTIVATE 双发会被合并成一次。
     if (m->message == WM_ACTIVATE) {
-        if (m_focusTimer) m_focusTimer->start();
+        // 恢复观察窗内晚到的回焦/失焦事件都并入同一个单发表面清理。
+        const qint64 focusNow = QDateTime::currentMSecsSinceEpoch();
+        if (m_restoreSurfaceWatchUntilMs > focusNow) {
+            m_focusSurfaceTimer->start();
+            if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
+                qInfo("[bd] focusSurface arm msg=activate t=%lld remain=%lld hold=%d guard=%d",
+                      static_cast<long long>(focusNow),
+                      static_cast<long long>(m_restoreSurfaceWatchUntilMs - focusNow),
+                      m_restoreBackdropHold ? 1 : 0, m_restoreGuard ? 1 : 0);
+        }
     }
     // ---- 非客户区一律不画 ----
     // 系统偶尔会自己发 WM_NCPAINT 去补画边框/标题栏（F11 往返、从最小化恢复时最明显），
@@ -1019,7 +1273,7 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
         }
     }
     if (m->message == WM_WINDOWPOSCHANGING && m->lParam && m_minimizedPending
-        && !m_normalRect.isNull()) {
+        && !m_minimizedFromMaximized && !m_normalRect.isNull()) {
         auto *wp = reinterpret_cast<WINDOWPOS *>(m->lParam);
         if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
             qInfo("[bd] wpos-restore-gate cx=%d cy=%d normal=%dx%d",
@@ -1037,6 +1291,11 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
             if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
                 qInfo("[bd] restore wpos fix -> %d,%d %dx%d", wp->x, wp->y, wp->cx, wp->cy);
         }
+    }
+    if (m->message == WM_WINDOWPOSCHANGING && m->lParam && m_minimizedPending
+        && m_minimizedFromMaximized && !qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG")) {
+        auto *wp = reinterpret_cast<WINDOWPOS *>(m->lParam);
+        qInfo("[bd] restore wpos keep maximized %d,%d %dx%d", wp->x, wp->y, wp->cx, wp->cy);
     }
 
     // ---- 拖动缩放结束：整窗(含 frame)重画一遍 ----
@@ -1077,6 +1336,10 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
                   dpiAwareName(processDpiAwareness()), dpiAwareName(windowDpiAwareness(hwnd)),
                   GetDpiForWindow(hwnd));
         }
+        if (m->wParam != SIZE_MINIMIZED && !m_restoreGuard) {
+            const LONG_PTR stableStyle = GetWindowLongPtr(hwnd, GWL_STYLE);
+            m_lastMaximized = IsZoomed(hwnd) || (stableStyle & WS_MAXIMIZE) != 0;
+        }
         // ---- 任务栏还原的 DPI 坐标系修正 ----
         // 最小化→点任务栏恢复这条路径，Windows 会把"最小化前窗口的物理矩形"当逻辑尺寸
         // 用（×DPR），窗口被放大一档（本机 125%：1290×752 → 1613×940），DWM 借这次重排
@@ -1086,6 +1349,15 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
         //   会把窗口卡在屏幕外（用户实测"恢复不起来"）。所以改为**持续跟踪正常态矩形**：
         //   非最小化、非最大化时的每次 WM_SIZE/WM_MOVE 都刷新 m_normalRect。
         if (m->wParam == SIZE_MINIMIZED) {
+            m_restoreSurfaceWatchUntilMs = 0;
+            if (m_focusSurfaceTimer) m_focusSurfaceTimer->stop();
+            // 54：最小化命令可能先清 WS_MAXIMIZE 再发 SIZE_MINIMIZED（SW_MINIMIZE 实测如此），
+            // 最小化瞬间读样式不可靠。复制最近非最小化态的缓存，最大化恢复不走窗口化纠正。
+            m_minimizedFromMaximized = m_lastMaximized;
+            if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
+                qInfo("[bd] restore hold begin t=%lld fromMax=%d",
+                      static_cast<long long>(QDateTime::currentMSecsSinceEpoch()),
+                      m_minimizedFromMaximized ? 1 : 0);
             // 标记"刚最小化过"：任务栏恢复的 WINDOWPOS 修正只认这个标志，避免误伤用户放大
             m_minimizedPending = true;
             // ⚠ 同时置位"亚克力销毁重建护栏"：窗口落到图标位置时会发 WM_MOVE → moveTimer
@@ -1094,7 +1366,9 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
             //   一直拦着 reassertBackdrop 的销毁重建。
             m_restoreBackdropHold = true;
         }
-        if (m->wParam == SIZE_RESTORED) {
+        // 最大化窗从任务栏恢复会发 SIZE_MAXIMIZED，而非 SIZE_RESTORED；两条都要
+        // 按 m_minimizedPending 启动恢复调度，否则最大化恢复完全绕过 heal/表面重建。
+        if (m->wParam == SIZE_RESTORED || m->wParam == SIZE_MAXIMIZED) {
             // 清"刚最小化"标志；若确实从最小化恢复（之前标过），任务栏/系统恢复已把
             // 窗口的 DPI 坐标空间弄乱（外部 DPI-unaware 视角从 1290 变 1613，DWM 按"标准窗"
             // 重画标题栏/描边）。不追坐标修正——应用自身读到的是正确物理矩形，追坐标没意义；
@@ -1102,37 +1376,38 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
             // 的系统标题栏。多拍是因为恢复动画/焦点转移可能在几百 ms 内分几波重写样式/重排，
             // 单拍拦不住后到的波次。
             const bool fromMinimize = m_minimizedPending;
+            const bool restoreFromMaximized = m_minimizedFromMaximized;
             m_minimizedPending = false;
+            m_minimizedFromMaximized = false;
             if (fromMinimize) {
+                // 焦点表面观察窗从恢复算起持续 15s。任务管理器关闭、shell 前台交接等
+                // 晚到激活可能越过 5s 亚克力护栏，期间由单一 focusSurfaceTimer 合并处理。
+                static constexpr qint64 kRestoreSurfaceWatchMs = 15000;
+                const qint64 restoreNow = QDateTime::currentMSecsSinceEpoch();
+                m_restoreSurfaceWatchUntilMs = restoreNow + kRestoreSurfaceWatchMs;
+                // 恢复稳定后只安排一次非几何表面清理；晚到的焦点事件会重启同一发。
+                m_focusSurfaceTimer->start(900);
+                if (!qEnvironmentVariableIsEmpty("MUYUN_GLASS_DEBUG"))
+                    qInfo("[bd] restore schedule t=%lld fromMax=%d focusWatch=%lld",
+                          static_cast<long long>(restoreNow),
+                          restoreFromMaximized ? 1 : 0,
+                          static_cast<long long>(kRestoreSurfaceWatchMs));
                 static const int kNormMs[] = { 0, 80, 250, 600 };
                 // 归一化进行中：护栏置位，期间不把窗口矩形写回 m_normalRect（见成员注释）
                 m_restoreGuard = true;
                 QTimer::singleShot(kNormMs[sizeof(kNormMs) / sizeof(kNormMs[0]) - 1] + 200,
-                                   this, [this]() { m_restoreGuard = false; });
+                                   this, [this]() {
+                                       m_restoreGuard = false;
+                                       // 恢复过渡中最后一条 WM_NCACTIVATE 只能缓存。
+                                       // 归一化结束后补放，DWM 才能在正确几何上更新焦点着色。
+                                       scheduleDeferredNcActivate(0);
+                                   });
                 // ⚠ 恢复稳定后才放行 reassertBackdrop 的 NONE→Acrylic 销毁重建：5s 覆盖
                 //   normalizeAfterRestore(0~600ms) + heal 自愈(4s)，期间 DWM 已把窗口从
                 //   图标位置还原、帧已重算，再销毁重建亚克力不会再画系统标题栏。
                 QTimer::singleShot(5000, this, [this]() { m_restoreBackdropHold = false; });
                 for (int d : kNormMs)
                     QTimer::singleShot(d, this, [this]() { normalizeAfterRestore(); });
-                // ⚠ 根因（2026-11-01 实测锁定）：无激活最小化→任务栏恢复时 shell **先激活**
-                //   仍在图标位置的窗口再还原几何，DWM 把系统标题栏烤进窗口表面（左上角
-                //   "暮云音乐"白框），普通重绘清不掉。normalizeAfterRestore 的 0~600ms 多拍
-                //   太早：DWM 还在恢复动画/重排，FRAMECHANGED 会被后续重排覆盖、白框回潮。
-                //   所以**恢复完全稳定后**再补几发 FRAMECHANGED（覆盖到 ~3.2s，兜住不同
-                //   机器上 DWM 画标题栏的晚到波次），让 DWM 丢弃已烤进的标题栏。
-                static const int kLateMs[] = { 1200, 2000, 3200 };
-                for (int d : kLateMs)
-                    QTimer::singleShot(d, this, [this]() { forceFrameRecalc(); });
-                // ⚠ 根因（2026-11-01 实测锁定）：上面 forceFrameRecalc 只发 FRAMECHANGED
-                //   （几何不变），而 DWM 已经把系统标题栏**持久烤进扩展帧表面**，FRAMECHANGED
-                //   根本清不掉（实验：NCRENDERING/FRAMECHANGED/backdrop重建/hide-show 全无效，
-                //   只有真实几何 nudge +1px 再回才清得掉）。所以这里再补几发**真实几何 nudge**，
-                //   强制 DWM 重建整个窗口表面，把烤进去的标题栏位图丢掉。晚到的波次由
-                //   startHealTimer 的常驻清理兜住（样式脏时也会走 stripStandardFrame 的脏路径）。
-                static const int kRebuildMs[] = { 1500, 2600, 3800 };
-                for (int d : kRebuildMs)
-                    QTimer::singleShot(d, this, [this]() { forceSurfaceRebuild(); });
                 // 持续自愈：DWM 可能在恢复动画/焦点转移的任意一拍才画系统标题栏，
                 // 单拍拦不住，开一段重复清理兜底。
                 startHealTimer();

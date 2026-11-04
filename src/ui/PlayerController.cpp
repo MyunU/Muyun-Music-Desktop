@@ -45,6 +45,42 @@ static bool lowerQuality(AudioQuality q, AudioQuality *out)
 // ⚠ 音质标签恒等于用户选择的档位（见 currentQualityLabel），与菜单 ✓ 同源，永不"实际档顶替选择"。
 //   m_actualQuality 只记录脚本真正返回的归一化档，供内部降档/校验逻辑用，不驱动对外显示。
 
+// ---------------------------------------------------------------------------
+// 歌词专用线程池
+// ---------------------------------------------------------------------------
+// 根因（用户 2026-11-03："歌词经常要手动点加载"）：歌词 worker 原先跑在 QtConcurrent
+// 全局池，和 resolveAndPlay（取播放链接，切歌瞬间必占一线程）、maybeResolveCover、
+// 搜索、下载、首页预览、本地扫描挤在同一口池子。全局池线程数 ≈ CPU 核数，忙时歌词
+// 任务排在队尾饿死，迟迟不出 → 顶栏停在"加载中"或直接显示"点击加载歌词"。
+// 解法：给歌词一条不与取源争抢的通道。2 线程是让"旧请求作废后的收尾"与"新歌请求"
+// 能并行，不至于旧 worker 还卡在 20s HTTP 超时上时新歌歌词也跟着排队。
+QThreadPool *PlayerController::lyricPool()
+{
+    static QThreadPool pool;
+    static const bool tuned = []() {
+        pool.setMaxThreadCount(2);
+        return true;
+    }();
+    Q_UNUSED(tuned);
+    return &pool;
+}
+
+void PlayerController::drainLyricPool()
+{
+    // 与全局池 waitForDone 同一纪律：超时强退，绝不让退出卡在"正在收尾"。
+    lyricPool()->waitForDone(5000);
+}
+
+// 退出收尾：先清本控制器的重试计时器，再等歌词专用池排空。⚠ 必须在成员析构前做完——
+// 在途歌词 worker / watcher 捕获了 this（令牌指针、song、retry 回调都引用控制器成员），
+// 若池还没排空就进入成员析构，晚到的 finished 回调会踩已析构对象（退出崩溃）。
+PlayerController::~PlayerController()
+{
+    m_seekClearTimer.stop();
+    m_songWatchdog.stop();
+    drainLyricPool();
+}
+
 PlayerController::PlayerController(QObject *parent) : QObject(parent)
 {
     m_engine = new PlayerEngine(this);
@@ -52,7 +88,8 @@ PlayerController::PlayerController(QObject *parent) : QObject(parent)
     connect(m_engine, &PlayerEngine::positionChanged, this,
             [this]() {
                 // seek 乐观值：引擎追上目标位置（允许 100ms 误差）后清除
-                if (m_pendingSeekMs >= 0 && m_engine->position() >= m_pendingSeekMs - 100) {
+                if (m_pendingSeekMs >= 0
+                    && qAbs(m_engine->position() - m_pendingSeekMs) <= 100) {
                     m_pendingSeekMs = -1;
                     m_seekClearTimer.stop();
                 }
@@ -76,6 +113,13 @@ PlayerController::PlayerController(QObject *parent) : QObject(parent)
     connect(m_engine, &PlayerEngine::playbackStateChanged, this,
             [this]() {
                 if (m_engine->state() == PlayerEngine::State::Playing) {
+                    // 真正出声了才收转圈：加载/取源/解码完成后**不要**提前清 m_loading，
+                    //   否则 QML 播放条会在"isLoading 已假、isPlaying 还没真"的空档里
+                    //   闪现"播放(▶)"图标（用户：转圈→暂停图标→播放）。
+                    if (m_loading) {
+                        m_loading = false;
+                        emit isLoadingChanged();
+                    }
                     // 时长校验：引擎实际时长与平台接口时长不一致 → 文件损坏/不完整 → 停掉重下
                     // ⚠ 单位：engine.duration() 毫秒，m_currentSong.duration 秒（Types.h L134）
                     // ⚠ 必须只在校验武装时做（m_durationCheckArmed）：切歌瞬间 stop() 的信号链
@@ -656,6 +700,8 @@ void PlayerController::resume()
 void PlayerController::stop()
 {
     cancelActiveResolution();
+    m_pendingSeekMs = -1;
+    m_seekClearTimer.stop();
     m_engine->stop();
     disarmSongWatchdog();
     m_durationCheckArmed = false;
@@ -797,6 +843,8 @@ void PlayerController::shufflePlaylist()
 void PlayerController::resolveAndPlay()
 {
     ++m_playGeneration;   // 代际递增：旧 watcher 回调发现不匹配直接丢弃，防切源回调风暴
+    m_pendingSeekMs = -1;
+    m_seekClearTimer.stop();
     // 切歌/换曲 → **bump 旧令牌**（不是替换！），让正在跑的旧 worker 在下一个检查点早退。
     // ⚠ 关键：绝不能 `m_resolutionToken = std::make_shared<...>()`——旧 worker 持有
     //   旧令牌的裸指针，替换后旧对象析构 → 悬垂指针；且新令牌是不同对象，旧 worker
@@ -882,13 +930,10 @@ void PlayerController::resolveAndPlayAt(AudioQuality startQ)
                 m_actualQuality = m_wantedQuality;
                 m_actualQualityKnown = true;
                 emit currentQualityChanged();
-                // ⚠ 缓存命中也是"不用加载了"：清 m_loading（上一首取源时置 true 的状态）
-                //   否则切到一首有缓存的歌 → playFile 直接播了 → 但 m_loading 还是 true →
-                //   播放条转圈不停（用户 #39 反馈"新歌已播但加载圈还在"的根因之一）。
-                if (m_loading) {
-                    m_loading = false;
-                    emit isLoadingChanged();
-                }
+                // ⚠ 缓存命中**也不**提前清 m_loading：转圈要等引擎真正 Playing 才收
+                //   （见 playbackStateChanged 处理器）。否则"isLoading 假、isPlaying 未真"
+                //   空档会闪现"播放(▶)"图标；且上一首取源置的 m_loading 会在此被清掉，
+                //   但 playFile 仍要异步装载 → 转圈提前灭。
                 m_engine->playFile(cached);
                 return;
             }
@@ -908,8 +953,10 @@ void PlayerController::resolveAndPlayAt(AudioQuality startQ)
             this, [this, watcher, song, gen]() {
                 const auto result = watcher->result();
                 watcher->deleteLater();
-                m_loading = false;
-                emit isLoadingChanged();
+                // ⚠ 这里**不**清 m_loading：转圈要等引擎真正 Playing 才收（见
+                //   playbackStateChanged 处理器），否则"isLoading 已假、isPlaying 未真"
+                //   空档会闪现"播放(▶)"图标。失败路径（result 空）由 resolveAndPlayAt
+                //   继续置 true / advanceOnPlayFailure 置 false 自理；成功路径交给 Playing。
 
                 // 歌曲可能已被切换，忽略过期结果
                 if (m_currentSong.identityKey() != song.identityKey()) return;
@@ -1227,7 +1274,14 @@ void PlayerController::loadLyric()
         m_lyricRetryKey = song.identityKey();
         m_lyricRetry = 0;
     }
-    auto *watcher = new QFutureWatcher<SongLyric>(this);
+    // worker 结果：lyric = 取到的歌词；cancelled = 因令牌作废（新一轮歌词/切歌已发起）
+    // 提前退出。⚠ 这个区分是"歌词要手动重载"的第二个根子：cancelled 的空结果不是
+    // "真取不到词"，不该烧掉本曲仅有的 2 次自动重试。
+    struct LyricResult {
+        SongLyric lyric;
+        bool cancelled = false;
+    };
+    auto *watcher = new QFutureWatcher<LyricResult>(this);
     // ⚠ 歌词走**自己的令牌**，只被"新一轮歌词请求"取代（下面的 bump），
     //   不再共用取源令牌 m_resolutionToken：pause()/stop()/切后台都会 bump 取源令牌，
     //   旧实现因此把在途歌词请求打断 → 返回空歌词 → 顶栏显示「点击加载歌词」，
@@ -1237,9 +1291,10 @@ void PlayerController::loadLyric()
     const quint64 tokSnap = m_lyricToken->snapshot();
     const ResolutionToken *tokPtr = m_lyricToken.get();
     const int lyricGen = ++m_lyricGeneration;
-    connect(watcher, &QFutureWatcher<SongLyric>::finished, this,
+    connect(watcher, &QFutureWatcher<LyricResult>::finished, this,
             [this, watcher, song, lyricGen]() {
-        const SongLyric lyric = watcher->result();
+        const LyricResult res = watcher->result();
+        const SongLyric lyric = res.lyric;
         watcher->deleteLater();
         // 代际不匹配 = 已有更新的歌词请求在跑（切歌/手动重载/重试）→ 丢弃，别用旧结果覆盖
         if (lyricGen != m_lyricGeneration) return;
@@ -1251,7 +1306,9 @@ void PlayerController::loadLyric()
         updateCurrentLyric();
         // 空歌词兜底：接口偶发失败/平台这一轮没给歌词 → 自动重试（600ms 后，最多 2 次），
         // 让"有歌词但没显示出来"的情况自愈，不用用户去点顶栏。
-        if (lyric.lines.isEmpty() && !song.isLocal() && m_lyricRetry < 2) {
+        // ⚠ 只在"令牌仍有效"（cancelled=false）时才算真失败、才消耗重试次数：
+        //   令牌被作废说明已有更新一轮请求在跑，重试只会白白 bump 令牌、把先到的结果也扔掉。
+        if (lyric.lines.isEmpty() && !res.cancelled && !song.isLocal() && m_lyricRetry < 2) {
             ++m_lyricRetry;
             const QString key = song.identityKey();
             QTimer::singleShot(600, this, [this, key]() {
@@ -1262,9 +1319,17 @@ void PlayerController::loadLyric()
         }
     });
     MusicSdk *sdk = MusicSdk::instance();
-    watcher->setFuture(QtConcurrent::run([sdk, song, tokPtr, tokSnap]() {
+    // ⚠ 歌词走专用池 lyricPool()，不进 QtConcurrent 全局池：全局池和 resolveAndPlay
+    //   （取播放链接）、封面、搜索、下载、首页、本地扫描共用，切歌瞬间被占满时歌词
+    //   worker 排队饿死，用户只能手动点加载（"歌词不稳定"主根因）。令牌指针仍指向
+    //   m_lyricToken（控制器成员，worker 生命周期内不会被析构），作废语义不变。
+    // QtConcurrent::run(pool,...) 的 finished 信号投递到 watcher 所在线程（主线程），
+    // 不受 worker 跑在哪个池影响，回调里碰 UI 状态安全。
+    watcher->setFuture(QtConcurrent::run(lyricPool(), [sdk, song, tokPtr, tokSnap]() -> LyricResult {
         // 检查点：worker 启动前先看令牌
-        if (tokPtr && tokPtr->isStale(tokSnap)) return SongLyric();
+        if (tokPtr && tokPtr->isStale(tokSnap)) return {{}, true};
+        // 退出收尾：HttpClient 已进关闭流程就别再打网络，让退出/自检快速排空
+        if (HttpClient::shuttingDown()) return {{}, true};
         SongLyric lyric;
         if (song.isLocal()) {
             // 本地歌曲：优先外挂 .lrc
@@ -1284,13 +1349,14 @@ void PlayerController::loadLyric()
             // 检测并合并主 LRC 中的内联翻译行（原文与译文交替出现在同一个 LRC 里的情况）
             LyricParser::dropLeadingTitleLine(lyric, song);
             LyricParser::mergeInlineTranslation(lyric, &song);
-            return lyric;
+            return {lyric, false};
         }
         // 歌词接口偶发失败（实测 rawLen=0 概率出现），按"解析后无行"判定，最多重试 3 次
         SongLyric rawFinal;
+        bool cancelled = false;
         for (int attempt = 0; attempt < 3 && !HttpClient::shuttingDown(); ++attempt) {
             // 检查点：每次尝试前看令牌
-            if (tokPtr && tokPtr->isStale(tokSnap)) break;
+            if (tokPtr && tokPtr->isStale(tokSnap)) { cancelled = true; break; }
             rawFinal = sdk->resolveLyric(song, tokPtr);
             if (!rawFinal.rawLrc.isEmpty()) {
                 // 确认能解析出至少一行歌词才算成功
@@ -1299,10 +1365,12 @@ void PlayerController::loadLyric()
             }
             if (attempt < 2) {
                 // 检查点：退避前看令牌
-                if (tokPtr && tokPtr->isStale(tokSnap)) break;
+                if (tokPtr && tokPtr->isStale(tokSnap)) { cancelled = true; break; }
                 QThread::msleep(400 * (attempt + 1)); // 400/800ms 递增退避
             }
         }
+        if (HttpClient::shuttingDown()) cancelled = true;
+        if (tokPtr && tokPtr->isStale(tokSnap)) cancelled = true;
         lyric = LyricParser::parseLrc(rawFinal.rawLrc);
         lyric.rawLrc = rawFinal.rawLrc;
         // 先剥掉开头"歌名 - 歌手"行，再检测并合并主 LRC 中的内联翻译行
@@ -1318,7 +1386,7 @@ void PlayerController::loadLyric()
             lyric.rawRoman = rawFinal.rawRoman;
             lyric.hasRoman = true;
         }
-        return lyric;
+        return {lyric, cancelled};
     }));
 }
 
