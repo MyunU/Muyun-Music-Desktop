@@ -70,15 +70,25 @@ HttpClient::HttpClient(QObject *parent) : QObject(parent)
     m_netThread = new QThread(this);
     m_netThread->setObjectName(QStringLiteral("MuyunNetThread"));
     m_netThread->start();
+    // 投递目标：必须 moveToThread(m_netThread)，execOnNetThread 才真正在网络线程的事件循环里跑。
+    m_netWorker = new QObject();
+    m_netWorker->moveToThread(m_netThread);
 }
 
 HttpClient::~HttpClient()
 {
-    // 正常退出：beginShutdown() 已置 s_shuttingDown → 在途请求 200ms 内中止，
-    // execOnNetThread 也不再投递（回退当前线程），这里等线程收尾即可。
+    // 正常退出：beginShutdown() 已置 s_shuttingDown → 在途请求 200ms 内中止、新请求直接返回，
+    // 这里等网络线程收尾即可。
+    const bool quitDiag = kDiag && qEnvironmentVariableIsSet("MUYUN_DEBUG_QUIT");
+    QElapsedTimer qt; if (quitDiag) qt.start();
     if (m_netThread) {
         m_netThread->quit();
-        m_netThread->wait(5000);
+        const bool ok = m_netThread->wait(5000);
+        if (quitDiag) { printf("[quit] ~HttpClient netThread wait=%d t=%lldms\n", int(ok), (long long)qt.elapsed()); fflush(stdout); }
+        if (ok) {   // 线程已停才能安全删除它名下的对象（超时则宁可泄漏也不跨线程删）
+            delete m_netWorker;
+            m_netWorker = nullptr;
+        }
     }
 }
 
@@ -91,29 +101,38 @@ HttpClient *HttpClient::instance()
 HttpResponse HttpClient::execOnNetThread(const QString &url, const QByteArray &data,
                                          bool isPost, const HttpOptions &opt)
 {
-    const bool useNetThread = m_netThread && m_netThread->isRunning()
-                              && !s_shuttingDown.load();
-    // ⚠ m_netThread 是 QThread 对象，亲和性（thread()）在**创建它的线程**（一般是主线程）：
-    //   invokeMethod(m_netThread, …) 实际把 lambda 投递到那个线程的队列，不是
-    //   MuyunNetThread 自己的事件循环。从该线程本身调用时 BlockingQueuedConnection
-    //   等于等自己 → 永久死锁（主线程直接 loadScript，脚本初始化里发 lx.request 就踩到，
-    //   --test-lxsource 一直卡在这里）。这种情况直接在当前线程执行，行为等价且不阻塞。
-    const bool onOwnerThread = !m_netThread
-                               || m_netThread->thread() == QThread::currentThread();
-    if (!useNetThread || onOwnerThread) {
-        // 退出中/线程不可用/调用方就是投递目标线程：回退当前线程（局部 QNAM）。
+    // 退出收尾：不再发起新请求（调用链里的降级/重试档位直接返回空，不等网络超时）。
+    if (s_shuttingDown.load()) {
+        HttpResponse r;
+        r.error = QStringLiteral("正在退出");
+        return r;
+    }
+    const bool useNetThread = m_netThread && m_netWorker && m_netThread->isRunning();
+    // ⚠ 投递目标必须是 m_netWorker（已 moveToThread 到 MuyunNetThread），不能是 QThread 对象
+    //   m_netThread 本身：QThread 对象的亲和性在创建它的线程（主线程），打在它上面实际是
+    //   投到主线程队列。worker 线程（LX 脚本 / 预缓存 / 歌词）里阻塞等主线程处理 →
+    //   主线程一旦退出 app.exec() 做收尾（waitForDone 等）就互等死锁 → 托盘退出"未响应"。
+    // 调用方就在主线程（owner，自检/加载脚本直调）或就在网络线程本身：直接在当前线程执行
+    // （与 2.1.0 行为一致，避免自锁，也不改变主线程直调的既有语义）。
+    const bool onOwnerThread = m_netThread
+                               && m_netThread->thread() == QThread::currentThread();
+    const bool onNetThread = m_netThread && QThread::currentThread() == m_netThread;
+    if (!useNetThread || onOwnerThread || onNetThread) {
         QNetworkAccessManager nam;
         return execOp(&nam, url, data, isPost ? 1 : 0, opt);
     }
     HttpResponse resp;
-    // ⚠ 投递到专用网络线程并阻塞等待：LX worker 阻塞期间**不泵自己的事件循环**，
-    //   因此不会嵌套处理 worker 队列里主线程/取源投递的 loadScript/musicUrl →
-    //   从根上消除 LxScriptEngine m_mutex 重入死锁。
-    QMetaObject::invokeMethod(m_netThread, [this, url, data, isPost, opt, &resp]() {
-        // 局部 QNAM 在专用网络线程创建/使用：响应信号派发到本线程事件循环（execOp 泵）。
+    const bool delivered = QMetaObject::invokeMethod(m_netWorker,
+        [this, url, data, isPost, opt, &resp]() {
+            // 局部 QNAM 在专用网络线程创建/使用：响应信号派发到本线程事件循环（execOp 泵）。
+            QNetworkAccessManager nam;
+            resp = execOp(&nam, url, data, isPost ? 1 : 0, opt);
+        }, Qt::BlockingQueuedConnection);
+    if (!delivered) {
+        // 网络线程事件循环已退出（收尾竞态）：回退当前线程
         QNetworkAccessManager nam;
-        resp = execOp(&nam, url, data, isPost ? 1 : 0, opt);
-    }, Qt::BlockingQueuedConnection);
+        return execOp(&nam, url, data, isPost ? 1 : 0, opt);
+    }
     return resp;
 }
 
@@ -157,6 +176,10 @@ HttpResponse HttpClient::execOp(QNetworkAccessManager *nam, const QString &url,
                                 const HttpOptions &opt)
 {
     HttpResponse resp;
+    if (s_shuttingDown.load()) {     // 退出收尾：不发起请求，立刻返回（别让 worker 干等超时）
+        resp.error = QStringLiteral("正在退出");
+        return resp;
+    }
     QNetworkRequest req;
     req.setUrl(QUrl(url));
     applyOptions(req, opt);
@@ -317,6 +340,10 @@ public:
         if (cancel && cancel->isCancelled()) {
             QFile::remove(savePath);
             if (finishCb) finishCb(false, QStringLiteral("已取消"));
+            return;
+        }
+        if (HttpClient::shuttingDown()) {   // 退出收尾：不再发起下载
+            if (finishCb) finishCb(false, QStringLiteral("正在退出"));
             return;
         }
 

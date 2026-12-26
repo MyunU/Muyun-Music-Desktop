@@ -17,6 +17,7 @@
 #include <QDebug>
 #include <QMetaObject>
 #include <QThread>
+#include <QElapsedTimer>
 #include <memory>
 #include <utility>
 
@@ -124,6 +125,9 @@ bool invokeOnLxWorker(LxScriptWorker *worker, QThread *thread, Fn &&fn)
 // 语义："这次取源已被上层 bump()，请尽早退出，别打下一档/下一平台的网络请求"。
 static inline bool resolutionCancelled(const ResolutionToken *tok, quint64 snap)
 {
+    // 应用退出收尾（HttpClient::beginShutdown）：所有在途取源链立刻停手，不再打下一档/重试，
+    // 否则退出时线程池要等整条降级链（每档还可能撞网络超时）→ 界面"未响应"。
+    if (HttpClient::shuttingDown()) return true;
     return tok && tok->isStale(snap);
 }
 
@@ -147,6 +151,8 @@ MusicSdk::MusicSdk(QObject *parent) : QObject(parent)
 
 MusicSdk::~MusicSdk()
 {
+    const bool quitDiag = kDiag && qEnvironmentVariableIsSet("MUYUN_DEBUG_QUIT");
+    QElapsedTimer qt; if (quitDiag) qt.start();
     {
         QWriteLocker wl(&m_lxEngineLock);
         LxScriptWorker *worker = m_lxWorker;
@@ -164,6 +170,7 @@ MusicSdk::~MusicSdk()
                         delete worker;
                     },
                     Qt::BlockingQueuedConnection);
+                if (quitDiag) { printf("[quit] ~MusicSdk lxWorker shutdown delivered=%d t=%lldms\n", int(delivered), (long long)qt.elapsed()); fflush(stdout); }
                 if (!delivered) {
                     worker->shutdown();
                     delete worker;

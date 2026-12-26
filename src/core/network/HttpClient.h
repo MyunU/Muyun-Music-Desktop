@@ -129,6 +129,9 @@ private:
     ~HttpClient() override;
     QNetworkAccessManager *m_nam = nullptr;
     QThread *m_netThread = nullptr;
+    /// 活在 m_netThread 里的投递目标：invokeMethod 必须打在这个对象上才会落到网络线程
+    /// 自己的事件循环（打在 QThread 对象上会投到它归属的线程=主线程 → 退出死锁）。
+    QObject *m_netWorker = nullptr;
     static std::atomic<bool> s_shuttingDown;
 };
 

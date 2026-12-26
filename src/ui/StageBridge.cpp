@@ -14,6 +14,7 @@
 #include <QQuickWindow>
 #include <QScreen>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QDir>
 #include <QFile>
 
@@ -127,10 +128,14 @@ StageBridge::StageBridge(PlayerController *player, SettingsController *settings,
 
 StageBridge::~StageBridge()
 {
+    const bool quitDiag = kDiag && qEnvironmentVariableIsSet("MUYUN_DEBUG_QUIT");
+    QElapsedTimer qt; if (quitDiag) qt.start();
     if (m_proc && m_proc->state() != QProcess::NotRunning) {
+        if (quitDiag) { printf("[quit] ~StageBridge kill stage proc\n"); fflush(stdout); }
         m_proc->kill();
         // 析构阶段不再 waitForFinished（避免与信号槽重入）；交给 OS 回收
     }
+    if (quitDiag) { printf("[quit] ~StageBridge done t=%lldms\n", (long long)qt.elapsed()); fflush(stdout); }
 }
 
 void StageBridge::attachWindow(QQuickWindow *window)

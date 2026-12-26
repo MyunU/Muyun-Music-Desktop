@@ -8301,7 +8301,32 @@ int main(int argc, char *argv[])
     if (!isSelfTest)
         QTimer::singleShot(4000, updater, &UpdateChecker::autoCheck);
 
+#ifdef MUYUN_SELFTES
+    // 退出诊断钩子（仅自检构建）：MUYUN_TEST_AUTOPLAY_MS 到点恢复播放当前歌；
+    // MUYUN_TEST_QUIT_MS 到点调 qApp->quit()（与托盘"退出"同一路径）。
+    if (qEnvironmentVariableIsSet("MUYUN_TEST_QUIT_MS")) {
+        const int quitMs = qEnvironmentVariableIntValue("MUYUN_TEST_QUIT_MS");
+        if (qEnvironmentVariableIsSet("MUYUN_TEST_AUTOPLAY_MS")) {
+            const int playMs = qEnvironmentVariableIntValue("MUYUN_TEST_AUTOPLAY_MS");
+            QTimer::singleShot(playMs, player, [player]() {
+                printf("[test-quit] autoplay togglePlay\n"); fflush(stdout);
+                QMetaObject::invokeMethod(player, "togglePlay");
+            });
+        }
+        QTimer::singleShot(quitMs, qApp, []() {
+            printf("[test-quit] qApp->quit()\n"); fflush(stdout);
+            qApp->quit();
+        });
+    }
+#endif
+
     const int ret = app.exec();
+    QElapsedTimer exitT; exitT.start();
+    const bool quitDiag = kDiag && qEnvironmentVariableIsSet("MUYUN_DEBUG_QUIT");
+    auto exitLog = [&](const char *what) {
+        if (quitDiag) { printf("[quit] %-30s t=%lldms\n", what, (long long)exitT.elapsed()); fflush(stdout); }
+    };
+    exitLog("app.exec returned");
 
     // ---- 退出收尾（新问题②：播放中托盘退出"未响应"的根因在此）----
     // 旧代码直接 QThreadPool::waitForDone()：worker 里在途的音源解析/歌词/下载请求
@@ -8310,18 +8335,24 @@ int main(int argc, char *argv[])
     // ⚠ 再等 10s 超时兜底：若某 worker 卡死（如换曲时旧 watcher 未取消 + 网络挂起），
     //    无限 waitForDone 会卡死程序。10s 足够正常任务收尾，超时强退防止用户"未响应"。
     Muyun::HttpClient::beginShutdown();
+    exitLog("beginShutdown");
     Muyun::HttpClient::instance()->cancelAll();
+    exitLog("cancelAll");
     // 歌词专用池先排空（不归全局池管，见 finishSelfTest 同名说明）
     Muyun::PlayerController::drainLyricPool();
+    exitLog("drainLyricPool");
     if (player) player->stop();   // 停解码线程/声卡，避免其回调在销毁期访问已析构对象
+    exitLog("player->stop");
     // 等待后台任务（音源解析/首页加载）结束，避免退出时的线程警告
     // 10s 超时：超时后强退，防止卡在"正在退出"状态
     const bool poolDone = QThreadPool::globalInstance()->waitForDone(10000);
+    exitLog("globalPool.waitForDone");
     if (!poolDone) {
         // 超时强退：有 worker 卡死，直接退出避免"未响应"
         std::_Exit(ret);
     }
     // 等后台写线程排空再返回：saveAsync/flush 只投递任务，不等会丢最后几次写盘。
     store->flushAllSync();
+    exitLog("store->flushAllSync");
     return ret;
 }

@@ -14,6 +14,7 @@
 #include <QGuiApplication>
 #include <QThread>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QUrl>
 #include <QFileInfo>
 #include <QRandomGenerator>
@@ -76,9 +77,12 @@ void PlayerController::drainLyricPool()
 // 若池还没排空就进入成员析构，晚到的 finished 回调会踩已析构对象（退出崩溃）。
 PlayerController::~PlayerController()
 {
+    const bool quitDiag = kDiag && qEnvironmentVariableIsSet("MUYUN_DEBUG_QUIT");
+    QElapsedTimer qt; if (quitDiag) qt.start();
     m_seekClearTimer.stop();
     m_songWatchdog.stop();
     drainLyricPool();
+    if (quitDiag) { printf("[quit] ~PlayerController drainLyricPool t=%lldms\n", (long long)qt.elapsed()); fflush(stdout); }
 }
 
 PlayerController::PlayerController(QObject *parent) : QObject(parent)
