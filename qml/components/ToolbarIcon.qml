@@ -16,6 +16,7 @@ Item {
         anchors.fill: parent
         radius: 17
         color: mouse.containsMouse ? theme.hoverColor : "transparent"
+        Behavior on color { ColorAnimation { duration: 110 } }
     }
 
     Icon {
@@ -23,12 +24,14 @@ Item {
         name: btn.glyph
         iconSize: 18
         iconColor: mouse.containsMouse ? theme.textColor : theme.subTextColor
+        Behavior on iconColor { ColorAnimation { duration: 110 } }
     }
 
     MouseArea {
         id: mouse
         anchors.fill: parent
         hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
         onClicked: btn.clicked()
     }
 

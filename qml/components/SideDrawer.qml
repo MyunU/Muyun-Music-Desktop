@@ -96,11 +96,19 @@ Item {
                     anchors.rightMargin: 10
                     spacing: 8
 
+                    Rectangle {
+                        Layout.preferredWidth: 4
+                        Layout.preferredHeight: 16
+                        Layout.alignment: Qt.AlignVCenter
+                        radius: 2
+                        color: theme.accentColor
+                    }
                     Text {
                         text: drawer.title
                         color: theme.textColor
-                        font.pixelSize: 15
+                        font.pixelSize: 16
                         font.bold: true
+                        font.letterSpacing: 0.3
                     }
                     Item { Layout.fillWidth: true }
                     IconButton {

@@ -139,9 +139,10 @@ var djBeatMapBusy = false;
 var djBeatMapToken = 0;
 var djBeatAnalysisTimer = null;
 var beatAnalysisConfig = {
-  delayMs: 1600,
-  minPlaybackSec: 1.2,
-  idleTimeout: 1400,
+  // Muyun 宿主：track 消息到达时通常已在播放，缩短起跑等待，让节拍图更早就位
+  delayMs: 300,
+  minPlaybackSec: 0.5,
+  idleTimeout: 500,
   skipMusicTempoWhilePlaying: false
 };
 var beatCam = {
@@ -1539,7 +1540,9 @@ function beatEventTime(ev) {
 function yieldToPaint() {
   return new Promise(function(resolve) {
     if (isHiddenForBackgroundOptimization() || typeof requestAnimationFrame !== 'function') {
-      setTimeout(resolve, 0);
+      // 隐藏页面里 rAF / setTimeout 会被 Chromium 节流到 ~1s/次：直接让出微任务，
+      // 让后台节拍分析（预热态）正常推进而不是每一步空等一秒
+      resolve();
     } else {
       requestAnimationFrame(function(){ setTimeout(resolve, 0); });
     }
@@ -1549,7 +1552,7 @@ function yieldToPaint() {
 function yieldToIdle(timeout) {
   return new Promise(function(resolve) {
     if (isHiddenForBackgroundOptimization()) {
-      setTimeout(resolve, Math.min(timeout || 80, 80));
+      resolve();
       return;
     }
     if (typeof requestIdleCallback === 'function') {
@@ -7505,8 +7508,16 @@ function getMusicTempoWorkerUrl() {
     'importScripts(d.scriptUrl||"/vendor/music-tempo.min.js");',
     'var C=self.MusicTempo||(typeof MusicTempo!=="undefined"?MusicTempo:null);',
     'if(!C)throw new Error("MusicTempo unavailable");',
-    'var mono=new Float32Array(d.mono);',
-    'var mt=new C(mono,{bufferSize:2048,hopSize:Math.max(128,Math.round(d.sampleRate*0.010)),timeStep:0.010,minBeatInterval:0.36,maxBeatInterval:0.95,expiryTime:8});',
+    'var mono;',
+    'if(d.channels&&d.channels.length){',
+    '  var chs=d.channels,nCh=chs.length,len=chs[0].length;',
+    '  var ds=Math.max(1,d.downsample|0||1);',
+    '  var outLen=Math.ceil(len/ds);',
+    '  mono=new Float32Array(outLen);',
+    '  var scale=1/(nCh*ds);',
+    '  for(var i=0;i<len;i++){var s=0;for(var c=0;c<nCh;c++)s+=chs[c][i];mono[Math.floor(i/ds)]+=s*scale;}',
+    '}else{mono=new Float32Array(d.mono||[]);}',
+    'var mt=new C(mono,{bufferSize:(d.bufferSize||2048),hopSize:Math.max(128,Math.round(d.sampleRate*0.010)),timeStep:0.010,minBeatInterval:0.36,maxBeatInterval:0.95,expiryTime:8});',
     'self.postMessage({ok:true,tempo:mt.tempo||0,beats:mt.beats||[]});',
     '}catch(err){self.postMessage({ok:false,error:(err&&err.message)||String(err)});}',
     '};'
@@ -7519,26 +7530,17 @@ async function analyzeMusicTempoInWorker(buffer, token) {
   if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return null;
   try {
     showBeatChip('后台锁定电影主拍…');
-    await yieldToIdle(isHiddenForBackgroundOptimization() ? 20 : 180);
     if (token !== beatMapToken) return null;
     var channels = buffer.numberOfChannels;
-    var len = buffer.length;
-    var mono = new Float32Array(len);
-    var chDataList = [];
-    for (var ch = 0; ch < channels; ch++) chDataList.push(buffer.getChannelData(ch));
-    var chScale = 1 / Math.max(1, channels);
-    var monoChunk = Math.max(4096, Math.floor(buffer.sampleRate * 0.70));
-    for (var monoStart = 0; monoStart < len; monoStart += monoChunk) {
-      var monoEnd = Math.min(len, monoStart + monoChunk);
-      for (var mi = monoStart; mi < monoEnd; mi++) {
-        var sum = 0;
-        for (var ci = 0; ci < channels; ci++) sum += chDataList[ci][mi] * chScale;
-        mono[mi] = sum;
-      }
-      if ((monoStart / monoChunk) % 2 === 1) {
-        await yieldToIdle(isHiddenForBackgroundOptimization() ? 10 : 60);
-        if (token !== beatMapToken) return null;
-      }
+    // 降采样到 ~24kHz（FFT 窗口按比例缩半）给 music-tempo；单声道下混 + 降采样都在 worker 里做，
+    // 主线程只做一次通道数据拷贝（可转移给 worker）——不再在主线程空转 1.5s+ 下混。
+    var ds = buffer.sampleRate >= 64000 ? 4 : (buffer.sampleRate >= 32000 ? 2 : 1);
+    var chCopies = [];
+    var transfers = [];
+    for (var ch = 0; ch < channels; ch++) {
+      var copy = new Float32Array(buffer.getChannelData(ch));
+      chCopies.push(copy);
+      transfers.push(copy.buffer);
     }
     var worker = new Worker(getMusicTempoWorkerUrl());
     return await new Promise(function(resolve) {
@@ -7571,10 +7573,12 @@ async function analyzeMusicTempoInWorker(buffer, token) {
         resolve(null);
       };
       worker.postMessage({
-        mono: mono.buffer,
-        sampleRate: buffer.sampleRate,
+        channels: chCopies,
+        sampleRate: buffer.sampleRate / ds,
+        bufferSize: 2048 / ds,
+        downsample: ds,
         scriptUrl: __assetUrl('music-tempo.min.js')
-      }, [mono.buffer]);
+      }, transfers);
     });
   } catch (err) {
     console.warn('music-tempo worker setup failed:', err);
@@ -7595,7 +7599,13 @@ function scheduleBeatAnalysis(songId, audioUrl, token, song) {
   hideBeatChip();
   beatAnalysisTimer = setTimeout(function waitForQuietStart(){
     beatAnalysisTimer = null;
-    if (token !== beatMapToken || !audio || audio.paused) return;
+    if (token !== beatMapToken) return;
+    if (!audio || audio.paused) {
+      // 起播瞬间（track 挂载与 playFile 几乎同时 / 预热态）可能还没进入 playing：
+      // 稍后重试，别直接放弃（否则整首歌都不会做离线节拍分析）
+      beatAnalysisTimer = setTimeout(waitForQuietStart, 400);
+      return;
+    }
     var current = audio.currentTime || 0;
     if (current < beatAnalysisConfig.minPlaybackSec) {
       beatAnalysisTimer = setTimeout(waitForQuietStart, Math.max(500, (beatAnalysisConfig.minPlaybackSec - current) * 1000));
@@ -7646,6 +7656,52 @@ function localBeatDiskKey(localKey, mode) {
   return 'local:' + localKey + ':' + (mode === 'dj' ? 'dj' : 'mr');
 }
 
+// 宿主（MuyunStage）没有 Mineradio 服务端 /api/beatmap/cache，磁盘缓存降级到 localStorage：
+// 舞台进程关闭后内存缓存会丢，没有这层持久化每次开播放页都要重跑整首离线节拍分析。
+var MUYUN_BEAT_LS_KEY = 'mineradio-muyun-beatmaps-v1';
+var MUYUN_BEAT_LS_MAX = 48;
+function hasLocalStorageBeatCache() {
+  try { return typeof localStorage !== 'undefined' && !!localStorage; } catch (e) { return false; }
+}
+function readBeatLocalCacheAll() {
+  try {
+    var raw = JSON.parse(localStorage.getItem(MUYUN_BEAT_LS_KEY) || '{}') || {};
+    return (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+  } catch (e) { return {}; }
+}
+function writeBeatLocalCacheAll(all) {
+  try { localStorage.setItem(MUYUN_BEAT_LS_KEY, JSON.stringify(all)); return true; } catch (e) { return false; }
+}
+// 同步读取：apiSetTrack 里直接命中本地缓存，0 延迟套用节拍图
+function readBeatLocalCacheSync(key) {
+  if (!key || !hasLocalStorageBeatCache()) return null;
+  try {
+    var entry = readBeatLocalCacheAll()[key];
+    if (!entry || !entry.map) return null;
+    return unpackLocalBeatMap(entry.map) || null;
+  } catch (e) { return null; }
+}
+function storeBeatLocalCache(key, map) {
+  if (!key || !map || !hasLocalStorageBeatCache()) return false;
+  try {
+    var packed = packLocalBeatMap(map);
+    if (!packed) return false;
+    var all = readBeatLocalCacheAll();
+    all[key] = { updatedAt: Date.now(), map: packed };
+    var keys = Object.keys(all);
+    if (keys.length > MUYUN_BEAT_LS_MAX) {
+      keys.sort(function(a, b){ return (all[a].updatedAt || 0) - (all[b].updatedAt || 0); });
+      for (var i = 0; i < keys.length - MUYUN_BEAT_LS_MAX; i++) delete all[keys[i]];
+    }
+    if (writeBeatLocalCacheAll(all)) return true;
+    // 超配额：砍掉较旧的一半再试一次
+    keys = Object.keys(all);
+    keys.sort(function(a, b){ return (all[a].updatedAt || 0) - (all[b].updatedAt || 0); });
+    for (var j = 0; j < Math.ceil(keys.length / 2); j++) delete all[keys[j]];
+    return writeBeatLocalCacheAll(all);
+  } catch (e) { return false; }
+}
+
 function updateBeatDiskCacheStatus(data) {
   if (!data) return;
   beatDiskCacheStatus.checked = true;
@@ -7663,7 +7719,14 @@ async function ensureBeatDiskCacheStatus() {
   try {
     updateBeatDiskCacheStatus(await apiJson('/api/beatmap/cache/status?t=' + Date.now()));
   } catch (e) {
-    updateBeatDiskCacheStatus({ enabled:false, mode:'memory-only', reason:'STATUS_FAILED' });
+    if (hasLocalStorageBeatCache())
+      updateBeatDiskCacheStatus({ enabled:true, mode:'localstorage', reason:'HOST_API_UNAVAILABLE' });
+    else
+      updateBeatDiskCacheStatus({ enabled:false, mode:'memory-only', reason:'STATUS_FAILED' });
+  }
+  if (!beatDiskCacheStatus.enabled && hasLocalStorageBeatCache()) {
+    updateBeatDiskCacheStatus({ enabled:true, mode:'localstorage',
+                               reason: beatDiskCacheStatus.reason || 'HOST_API_UNAVAILABLE' });
   }
   return beatDiskCacheStatus;
 }
@@ -7672,6 +7735,11 @@ async function readBeatDiskCache(key) {
   if (!key || beatMapCache[key]) return beatMapCache[key] || null;
   var st = await ensureBeatDiskCacheStatus();
   if (!st.enabled) return null;
+  if (st.mode === 'localstorage') {
+    var localMap = readBeatLocalCacheSync(key);
+    if (localMap) beatMapCache[key] = localMap;
+    return localMap;
+  }
   try {
     var r = await apiJson('/api/beatmap/cache?key=' + encodeURIComponent(key) + '&t=' + Date.now());
     if (r && r.enabled === false) updateBeatDiskCacheStatus(r);
@@ -7690,6 +7758,11 @@ async function writeBeatDiskCache(key, map, song, mode) {
   if (!key || !map) return false;
   var st = await ensureBeatDiskCacheStatus();
   if (!st.enabled) return false;
+  if (st.mode === 'localstorage') {
+    var ok = storeBeatLocalCache(key, map);
+    if (ok) console.log('beatmap saved to localStorage:', key);
+    return ok;
+  }
   try {
     var packed = packLocalBeatMap(map);
     if (!packed) return false;
@@ -7902,6 +7975,7 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     async function makeFrameEnergy(pcm) {
       var frames = Math.floor(pcm.length / winSize);
       var out = new Float32Array(frames);
+      var lastEnergyYield = performance.now();
       for (var f = 0; f < frames; f++) {
         var s = 0;
         var off2 = f * winSize;
@@ -7910,7 +7984,9 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
           s += v * v;
         }
         out[f] = Math.sqrt(s / winSize);
-        if (f > 0 && f % 520 === 0) {
+        // 按耗时让出（原来固定每 520 帧 yieldToPaint 一次，长歌 4 条频带累计白等数秒）
+        if ((f & 127) === 127 && performance.now() - lastEnergyYield > 12) {
+          lastEnergyYield = performance.now();
           await yieldToPaint();
           if (token !== beatMapToken) return null;
         }
@@ -9764,7 +9840,7 @@ async function startLocalBeatAnalysis(mode) {
 function smoothBeatMapHandoff(songId, map, token, song) {
   if (!map) return;
   showBeatChip('节奏缓冲中…');
-  var wait = Math.max(260, Math.min(720, 340 + (beatPulse + beatCam.punch) * 260));
+  var wait = Math.max(120, Math.min(360, 180 + (beatPulse + beatCam.punch) * 160));
   var apply = function() {
     if (token !== beatMapToken) return;
     beatMapCache[songId] = map;
@@ -12765,7 +12841,17 @@ function apiSetTrack(song) {
         alignBeatCameraCursorToTime(audio && isFinite(audio.currentTime) ? audio.currentTime : 0);
         applyCinemaProfileFromBeatMap(currentBeatMap);
       } else {
-        scheduleBeatAnalysis(beatKey, beatUrl, beatMapToken, song);
+        var cachedLocalMap = readBeatLocalCacheSync(beatKey);
+        if (cachedLocalMap) {
+          beatMapCache[beatKey] = cachedLocalMap;
+          currentBeatMap = cachedLocalMap;
+          beatMapNextIdx = 0;
+          alignBeatCameraCursorToTime(audio && isFinite(audio.currentTime) ? audio.currentTime : 0);
+          applyCinemaProfileFromBeatMap(currentBeatMap);
+          console.log('localStorage 节拍缓存命中:', beatKey, cachedLocalMap.visualBeatCount || 0);
+        } else {
+          scheduleBeatAnalysis(beatKey, beatUrl, beatMapToken, song);
+        }
       }
     }
   } else {
@@ -12988,7 +13074,25 @@ bindPlayerControlAnimations();
 scheduleUiWarmTask(function(){
   if (__disposed) return;
   updateControlGlassDisplacementMap();
-  try { if (renderer && renderer.compile && scene && camera) renderer.compile(scene, camera); } catch (e) {}
+  try {
+    if (renderer && renderer.compile && scene && camera) {
+      // 分两步编译：先编首帧要用的主粒子材质，再把 bloom 材质（同一份超大顶点着色器，冷缓存同样要
+      // 数秒）排到下一轮。这样预热期间用户提前点开播放页时，首帧能更早出来，不会卡在一次性编译里。
+      var __deferredBloom = null;
+      if (typeof bloomParticles !== 'undefined' && bloomParticles && bloomParticles.parent === scene) {
+        __deferredBloom = bloomParticles;
+        scene.remove(__deferredBloom);
+      }
+      renderer.compile(scene, camera);
+      if (__deferredBloom) {
+        setTimeout(function() {
+          if (__disposed) return;
+          scene.add(__deferredBloom);
+          try { renderer.compile(scene, camera); } catch (e) {}
+        }, 0);
+      }
+    }
+  } catch (e) {}
 }, 900);
 if (fx.floatLayer) createFloatLayer();
 if (fx.particleLyrics) createLyricsParticles();

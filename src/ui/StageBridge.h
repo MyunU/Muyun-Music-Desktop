@@ -123,6 +123,7 @@ private slots:
 
 private:
     bool launch();
+    void maybePrewarm();
     void sendJson(const QJsonObject &obj);
     void handleEvent(const QJsonObject &obj);
     void pushTrackNow();
@@ -153,12 +154,13 @@ private:
     QTimer *m_clockTimer = nullptr;    // 50ms 进度时钟
     bool   m_holdClock = false;        // 自检注入后挂起 50ms 时钟（防 p=0 盖掉注入的 p=1）
     QTimer *m_boundsTimer = nullptr;   // 窗口几何节流
-    QTimer *m_audioRetryTimer = nullptr; // 2s：等待播放音频落盘后挂载 track.bin
+    QTimer *m_warmIdleTimer = nullptr; // 关闭播放页后保留预热舞台的宽限期（到期杀进程省内存）
     bool   m_boundsDirty = false;
 
     bool m_active = false;         // 进程活着
     bool m_immersive = false;      // 舞台页沉浸模式（页面回报）
     bool m_wanted = false;         // 页面意图：希望舞台显示
+    bool m_warm = false;           // 预热意图：mineradio 样式下后台保持舞台（隐藏）就绪
     bool m_pageReady = false;      // stage 页面 ready
     bool m_engineReady = false;    // 引擎实例就绪
     bool m_unavailable = false;    // 环境缺失（不重试）
@@ -172,6 +174,7 @@ private:
 
     QString m_lastTrackId;
     QString m_attachedAudioPath;   // 已挂到 track.bin 的源文件路径（去重）
+    QString m_attachedAudioSongId; // 上述音频对应的歌曲 identityKey（防切歌瞬间把旧音频挂给新歌）
     QJsonObject m_lastTrack;       // 最近一次推送的 track 载荷（补 url 时复用）
     int m_coverJobSeq = 0;         // 封面下载代际（防串台）
 };

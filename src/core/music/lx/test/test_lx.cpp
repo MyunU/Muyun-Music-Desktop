@@ -2,18 +2,36 @@
 // 用法：lx_smoke_test [脚本路径] [source] [songmid]
 #include <QCoreApplication>
 #include <QDebug>
+#include <QEventLoop>
+#include <QFile>
 #include <QFileInfo>
+#include <QThread>
 #include <QtConcurrent>
 #include <cstdio>
 
 #include "core/music/lx/LxScriptEngine.h"
+#include "core/network/HttpClient.h"
 
 #define LOG(...) do { fprintf(stderr, __VA_ARGS__); fflush(stderr); } while(0)
+
+/// 等 worker 结果时主线程要泵事件循环：HttpClient::execOnNetThread 把脚本的 lx.request
+/// 投递回主线程执行（QThread 对象亲和性在主线程）；主线程若是阻塞在 fut.result() 上，
+/// 脚本发出的第一个请求就会死锁（以前跑真实脚本卡在 [4] 就是这个原因）。
+template <typename T>
+static T waitFuturePumping(QFuture<T> fut)
+{
+    while (!fut.isFinished()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(1);
+    }
+    return fut.result();
+}
 
 int main(int argc, char *argv[])
 {
     setvbuf(stderr, nullptr, _IONBF, 0);
     QCoreApplication app(argc, argv);
+    Muyun::HttpClient::instance();   // 与产品启动一致：单例在主线程创建
 
     QString scriptPath = (argc > 1) ? QString::fromUtf8(argv[1])
                                     : QStringLiteral("lx_smoke.js");
@@ -26,6 +44,16 @@ int main(int argc, char *argv[])
     const QString quality = (argc > 4) ? QString::fromUtf8(argv[4]) : QStringLiteral("320k");
 
     LOG("[1] 创建引擎\n");
+    // 文本特征预检（与导入用同一个函数）：混淆写法（globalThis["lx"] 等）也必须返回 1
+    {
+        QFile sf(scriptPath);
+        if (sf.open(QIODevice::ReadOnly)) {
+            const QString code = QString::fromUtf8(sf.readAll());
+            sf.close();
+            LOG("[1a] 文本特征预检 looksLikeLxScript=%d\n",
+                Muyun::LxScriptEngine::looksLikeLxScript(code) ? 1 : 0);
+        }
+    }
     Muyun::LxScriptEngine engine;
 
     LOG("[2] 加载脚本: %s\n", scriptPath.toUtf8().constData());
@@ -42,7 +70,7 @@ int main(int argc, char *argv[])
             QString e;
             return engine.loadScript(scriptPath, &e) ? QString() : e;
         });
-        err = fut.result();
+        err = waitFuturePumping(fut);
         if (!err.isEmpty()) {
             LOG("[FAIL] 脚本加载失败: %s\n", err.toUtf8().constData());
             return 1;
@@ -111,7 +139,7 @@ int main(int argc, char *argv[])
             QString u2 = engine.musicUrl(source, info, quality, &e2);
             return qMakePair(u2, e2);
         });
-        const auto r = fut.result();
+        const auto r = waitFuturePumping(fut);
         u = r.first;
         e = r.second;
     }

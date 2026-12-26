@@ -425,6 +425,7 @@ void PlayerEngine::startPlayback(const QString &localPath)
     m_currentLocalPath = localPath;
     m_pendingSeekMs = -1;   // 新曲目不得继承旧 seek 目标
     m_effectFailedPath.clear();    // 新曲目重新评估音效管线
+    emit playbackSourceChanged(localPath);
 
     // 音效管线：只在"任一音效开启 + 音源是 MP3"时启用，其余一律 QMediaPlayer。
     // 走音效线时**不创建** QMediaPlayer/QAudioOutput：这俩各自会打开一个 WASAPI 会话

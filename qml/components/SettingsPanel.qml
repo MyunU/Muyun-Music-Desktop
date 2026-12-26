@@ -57,7 +57,7 @@ Popup {
 
         // ================= 左侧分类 =================
         Rectangle {
-            Layout.preferredWidth: 150
+            Layout.preferredWidth: 160
             Layout.fillHeight: true
             color: theme.bgColor
             radius: 14
@@ -67,27 +67,56 @@ Popup {
                 anchors.margins: 12
                 spacing: 4
 
-                Text {
-                    text: "设置"
-                    color: theme.textColor
-                    font.pixelSize: 16
-                    font.bold: true
+                RowLayout {
+                    spacing: 8
                     Layout.bottomMargin: 10
+                    Layout.leftMargin: 6
+                    Icon {
+                        name: "gear"
+                        iconSize: 16
+                        iconColor: theme.accentColor
+                    }
+                    Text {
+                        text: "设置"
+                        color: theme.textColor
+                        font.pixelSize: 17
+                        font.bold: true
+                    }
                 }
 
                 Repeater {
                     model: panel.sectionList
                     delegate: Rectangle {
+                        id: secItem
                         required property var modelData
+                        readonly property bool sel: panel.section === modelData.id
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 34
-                        radius: 8
+                        Layout.preferredHeight: 38
+                        radius: 10
                         Behavior on color { ColorAnimation { duration: 140 } }
-                        color: panel.section === modelData.id ? theme.activeColor
-                                                              : (secHover.containsMouse ? theme.hoverColor : "transparent")
-                        // #31-⑧ tab 化：选中态左侧 accent 指示条
+                        color: (!sel && secHover.containsMouse) ? theme.hoverColor : "transparent"
+
+                        // 选中态：暖色渐变底 + 细描边（与主侧栏同一套视觉语言）
                         Rectangle {
-                            visible: panel.section === modelData.id
+                            anchors.fill: parent
+                            radius: parent.radius
+                            visible: secItem.sel
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop {
+                                    position: 0.0
+                                    color: Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b, 0.22)
+                                }
+                                GradientStop {
+                                    position: 1.0
+                                    color: Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b, 0.04)
+                                }
+                            }
+                            border.width: 1
+                            border.color: Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b, 0.30)
+                        }
+                        Rectangle {
+                            visible: secItem.sel
                             anchors.left: parent.left
                             anchors.verticalCenter: parent.verticalCenter
                             width: 3; height: 18; radius: 2
@@ -95,19 +124,19 @@ Popup {
                         }
                         Text {
                             anchors.left: parent.left
-                            anchors.leftMargin: 14
+                            anchors.leftMargin: 16
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.name
-                            color: panel.section === modelData.id ? theme.accentColor : theme.textColor
+                            text: secItem.modelData.name
+                            color: secItem.sel ? theme.accentColor : theme.textColor
                             font.pixelSize: 13
-                            font.bold: panel.section === modelData.id
+                            font.weight: secItem.sel ? Font.DemiBold : Font.Normal
                         }
                         MouseArea {
                             id: secHover
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: panel.section = modelData.id
+                            onClicked: panel.section = secItem.modelData.id
                         }
                     }
                 }
@@ -123,11 +152,22 @@ Popup {
             Layout.margins: 20
             spacing: 14
 
-            Text {
-                text: panel.sectionName(panel.section)
-                color: theme.textColor
-                font.pixelSize: 17
-                font.bold: true
+            RowLayout {
+                spacing: 9
+                Rectangle {
+                    Layout.preferredWidth: 4
+                    Layout.preferredHeight: 18
+                    Layout.alignment: Qt.AlignVCenter
+                    radius: 2
+                    color: theme.accentColor
+                }
+                Text {
+                    text: panel.sectionName(panel.section)
+                    color: theme.textColor
+                    font.pixelSize: 18
+                    font.bold: true
+                    font.letterSpacing: 0.5
+                }
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderColor }
 
@@ -1235,6 +1275,59 @@ Popup {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: settings.playerStyle = styleCard.modelData.id
+                            }
+                        }
+                    }
+                }
+
+                // 启动时后台预加载舞台播放页（隐藏），打开更快；关掉可释放内存
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 58
+                    radius: 12
+                    color: theme.cardColor
+                    border.color: theme.borderColor
+                    border.width: 1
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        spacing: 12
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text {
+                                text: "启动时预加载播放页"
+                                color: theme.textColor
+                                font.pixelSize: 13
+                                font.bold: true
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "在后台提前准备好全屏播放页（仅 Mineradio 样式），打开更快；关闭可释放约 200MB 内存"
+                                color: theme.subTextColor
+                                font.pixelSize: 11
+                                wrapMode: Text.Wrap
+                            }
+                        }
+                        Rectangle {
+                            Layout.preferredWidth: 40
+                            Layout.preferredHeight: 22
+                            radius: 11
+                            color: settings.stagePrewarm ? theme.accentColor : theme.hoverColor
+                            Rectangle {
+                                width: 18; height: 18; radius: 9
+                                color: "white"
+                                anchors.verticalCenter: parent.verticalCenter
+                                x: settings.stagePrewarm ? parent.width - width - 2 : 2
+                                Behavior on x { NumberAnimation { duration: 120 } }
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -4
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: settings.stagePrewarm = !settings.stagePrewarm
                             }
                         }
                     }

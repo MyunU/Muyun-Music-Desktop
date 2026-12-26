@@ -127,38 +127,62 @@ Item {
                 }
             }
 
+            // 标题左侧 accent 竖条（与首页分区标题同一视觉语言）
+            Rectangle {
+                visible: page.title.length > 0
+                Layout.preferredWidth: 4
+                Layout.preferredHeight: 18
+                Layout.alignment: Qt.AlignVCenter
+                radius: 2
+                color: theme.accentColor
+            }
+
             Text {
                 text: page.title.length > 0 ? page.title : "列表"
                 color: theme.textColor
-                font.pixelSize: 20
+                font.pixelSize: 22
                 font.bold: true
+                font.letterSpacing: 0.3
             }
-            Text {
-                text: page.songs.length > 0
-                      ? (page.filterText.length > 0
-                         ? ("匹配 " + page.shownSongs.length + " / " + page.songs.length + " 首")
-                         : ("共 " + page.songs.length + " 首"))
-                      : ""
-                color: theme.subTextColor
-                font.pixelSize: 12
+            Rectangle {
+                visible: page.songs.length > 0
+                Layout.alignment: Qt.AlignVCenter
+                width: countLabel.implicitWidth + 18
+                height: 20
+                radius: 10
+                color: Qt.rgba(theme.textColor.r, theme.textColor.g, theme.textColor.b, 0.06)
+                Text {
+                    id: countLabel
+                    anchors.centerIn: parent
+                    text: page.filterText.length > 0
+                          ? ("匹配 " + page.shownSongs.length + " / " + page.songs.length + " 首")
+                          : ("共 " + page.songs.length + " 首")
+                    color: theme.subTextColor
+                    font.pixelSize: 11
+                }
             }
 
             // 页内搜索框
             Rectangle {
                 visible: page.showFilter && page.songs.length > 0
-                Layout.preferredWidth: 170
-                Layout.preferredHeight: 30
+                Layout.preferredWidth: 180
+                Layout.preferredHeight: 32
                 Layout.alignment: Qt.AlignVCenter
-                radius: 15
+                radius: 16
                 color: theme.bgColor
                 border.color: page.filterText.length > 0 ? theme.accentColor : theme.borderColor
                 border.width: 1
+                Behavior on border.color { ColorAnimation { duration: 120 } }
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 10
+                    anchors.leftMargin: 11
                     anchors.rightMargin: 8
                     spacing: 6
-                    Icon { name: "search"; iconSize: 12; iconColor: theme.subTextColor }
+                    Icon {
+                        name: "search"
+                        iconSize: 12
+                        iconColor: page.filterText.length > 0 ? theme.accentColor : theme.subTextColor
+                    }
                     TextInput {
                         id: pageFilterInput
                         Layout.fillWidth: true
@@ -177,15 +201,17 @@ Item {
                             visible: pageFilterInput.text.length === 0 && !pageFilterInput.activeFocus
                         }
                     }
-                    Item {
+                    Rectangle {
                         Layout.preferredWidth: 16
                         Layout.preferredHeight: 16
+                        radius: 8
                         visible: page.filterText.length > 0
+                        color: filterClearHover.containsMouse ? theme.hoverColor : "transparent"
                         Text {
                             anchors.centerIn: parent
                             text: "✕"
                             color: filterClearHover.containsMouse ? theme.textColor : theme.subTextColor
-                            font.pixelSize: 11
+                            font.pixelSize: 10
                         }
                         MouseArea {
                             id: filterClearHover
@@ -315,18 +341,47 @@ Item {
 
             Rectangle {
                 visible: page.songs.length > 0 && !page.batchMode
-                width: 92; height: 32; radius: 16
-                color: playMouse.containsMouse ? Qt.lighter(theme.accentColor, 1.1) : theme.accentColor
+                width: 98; height: 32; radius: 16
+                color: "transparent"
+
+                // 悬停外发光
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    radius: 20
+                    z: -1
+                    visible: playMouse.containsMouse
+                    color: Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b, 0.18)
+                }
+                // 主渐变底
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 16
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0.0; color: Qt.lighter(theme.accentColor, 1.16) }
+                        GradientStop { position: 1.0; color: theme.accentColor }
+                    }
+                }
+                // 悬停提亮
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 16
+                    color: "#ffffff"
+                    opacity: playMouse.containsMouse ? 0.14 : 0
+                    Behavior on opacity { NumberAnimation { duration: 110 } }
+                }
                 RowLayout {
                     anchors.centerIn: parent
                     spacing: 6
                     Icon { name: "play"; iconSize: 13; iconColor: "#ffffff" }
-                    Text { text: "播放全部"; color: "white"; font.pixelSize: 12 }
+                    Text { text: "播放全部"; color: "white"; font.pixelSize: 12; font.bold: true }
                 }
                 MouseArea {
                     id: playMouse
                     anchors.fill: parent
                     hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
                     onClicked: page.playAll()
                 }
             }
@@ -338,8 +393,25 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            spacing: 2
+            spacing: 4
             model: page.shownSongs
+
+            // 细滚动条：悬停/拖动提亮
+            ScrollBar.vertical: ScrollBar {
+                id: listScroll
+                policy: ScrollBar.AsNeeded
+                contentItem: Rectangle {
+                    implicitWidth: 4
+                    radius: 2
+                    // 内容不够一屏（size >= 1）时隐藏，避免空列表也画出一条长线
+                    opacity: listScroll.size < 1.0 ? 1.0 : 0.0
+                    color: (listScroll.pressed || listScroll.hovered)
+                           ? Qt.rgba(theme.textColor.r, theme.textColor.g, theme.textColor.b, 0.45)
+                           : Qt.rgba(theme.textColor.r, theme.textColor.g, theme.textColor.b, 0.18)
+                    Behavior on color { ColorAnimation { duration: 120 } }
+                }
+                background: Item {}
+            }
 
             // 取消喜欢/移除歌曲会整体重赋 songs 数组 → ListView 在 model setter 内部就把
             // contentY 重置（onModelChanged 里再抓已太晚——上一版 keepY 自动跟踪因此失效）。
@@ -398,12 +470,38 @@ Item {
                 }
             }
 
-            Text {
+            // 空态：图标 + 主文案 + 提示
+            Column {
                 anchors.centerIn: parent
-                text: page.filterText.length > 0 ? "无匹配歌曲" : "暂无内容"
-                color: theme.subTextColor
-                font.pixelSize: 13
+                spacing: 10
                 visible: list.count === 0
+                Rectangle {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: 64
+                    height: 64
+                    radius: 32
+                    color: theme.hoverColor
+                    Icon {
+                        anchors.centerIn: parent
+                        name: page.filterText.length > 0 ? "search" : "music"
+                        iconSize: 26
+                        iconColor: theme.subTextColor
+                    }
+                }
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: page.filterText.length > 0 ? "无匹配歌曲" : "暂无内容"
+                    color: theme.textColor
+                    font.pixelSize: 14
+                    font.bold: true
+                }
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: page.filterText.length === 0
+                    text: "去首页看看推荐吧"
+                    color: theme.subTextColor
+                    font.pixelSize: 12
+                }
             }
         }
     }

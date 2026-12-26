@@ -11,6 +11,12 @@
 <title>MuyunStage</title>
 <link rel="stylesheet" href="/mineradio/mineradio.css">
 <link rel="stylesheet" href="/host.css">
+<!-- 预加载：让模块图与 host.js 并行拉取/解析，缩短 启动→ready 的串行瀑布 -->
+<link rel="modulepreload" href="/vendor/three.module.js">
+<link rel="modulepreload" href="/vendor/gsap-esm.js">
+<link rel="modulepreload" href="/vendor/music-tempo-esm.js">
+<link rel="modulepreload" href="/spectrum.js">
+<link rel="modulepreload" href="/mineradio/engine.js?v=20261222.1">
 </head>
 <body>
 <div class="mineradio-player diy-mode" id="stage-root">
@@ -143,6 +149,6 @@ setTimeout(function () {
 </script>
 <!-- #5 cache-bust: 版本戳。ES 模块被 Chromium 按 30 天启发式缓存,
      每次发新版都要改这里, 否则用户拿到的是旧 engine.js。 -->
-<script type="module" src="/host.js?v=20261024.8"></script>
+<script type="module" src="/host.js?v=20261222.1"></script>
 </body>
 </html>

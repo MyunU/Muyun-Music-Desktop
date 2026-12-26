@@ -120,6 +120,9 @@ signals:
     void audioDeviceChanged(const QString &name);
     /// 音效是否真正生效（音效管线接管 / 回退普通内核）变化时发出，驱动 UI 提示
     void effectsRuntimeChanged();
+    /// 新的本地音频文件真正开始装载（切歌/缓存命中/下载完成）时发出，带文件路径。
+    /// 舞台桥用它立即挂载 track.bin，不必再靠轮询等 2 秒。
+    void playbackSourceChanged(const QString &path);
 
 private slots:
     void onDownloadFinished(bool ok, const QString &err);

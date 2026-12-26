@@ -39,12 +39,15 @@ Rectangle {
     }
 
     width: ListView.view ? ListView.view.width : 0
-    height: 60
-    radius: 8
+    height: 62
+    radius: 10
     color: row.picked ? Qt.alpha(theme.accentColor, 0.14)
          : row.hovered ? theme.hoverColor
          : row.isCurrentSong ? Qt.alpha(theme.accentColor, 0.12)
          : "transparent"
+    border.width: row.isCurrentSong ? 1 : 0
+    border.color: Qt.alpha(theme.accentColor, 0.28)
+    Behavior on color { ColorAnimation { duration: 110 } }
 
     // hover 用 HoverHandler：鼠标停到行内控件（平台胶囊/爱心）上也不会误判"离开"
     HoverHandler {
@@ -68,12 +71,20 @@ Rectangle {
 
             Text {
                 anchors.fill: parent
-                visible: !row.isCurrentSong
+                visible: !row.isCurrentSong && !(row.hovered && !row.batchMode)
                 text: (row.songIndex + 1)
                 color: theme.subTextColor
                 font.pixelSize: 12
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
+            }
+            // 悬停时序号变成播放小图标（提示"点击播放"）
+            Icon {
+                anchors.centerIn: parent
+                visible: row.hovered && !row.isCurrentSong && !row.batchMode
+                name: "play"
+                iconSize: 13
+                iconColor: theme.accentColor
             }
             Row {
                 id: eqRow
@@ -138,7 +149,7 @@ Rectangle {
 
             Rectangle {
                 anchors.fill: parent
-                radius: 6
+                radius: 8
                 color: theme.cardColor
                 clip: true
 
@@ -162,7 +173,7 @@ Rectangle {
             // hover 播放遮罩（批量模式下不提示播放，点击是勾选）
             Rectangle {
                 anchors.fill: parent
-                radius: 6
+                radius: 8
                 color: "#99000000"
                 visible: row.hovered && !row.batchMode
                 Icon {
@@ -208,17 +219,21 @@ Rectangle {
             visible: !row.batchMode          // 批量模式收起，避免吃掉本该落在行上的点击
             readonly property string effName: { player.songPlatformVersion;
                                                  return row.song ? player.songPlatformName(row.song) : "" }
-            Layout.preferredWidth: 58
+            Layout.preferredWidth: 60
             Layout.preferredHeight: 20
             radius: 10
-            color: platMouse.containsMouse ? Qt.alpha(theme.accentColor, 0.16) : theme.hoverColor
+            color: platMouse.containsMouse ? Qt.alpha(theme.accentColor, 0.14) : theme.hoverColor
+            border.width: 1
+            border.color: platMouse.containsMouse ? Qt.alpha(theme.accentColor, 0.5) : theme.borderColor
             Behavior on color { ColorAnimation { duration: 120 } }
+            Behavior on border.color { ColorAnimation { duration: 120 } }
 
             Text {
                 anchors.centerIn: parent
                 text: platTag.effName
-                color: theme.subTextColor
+                color: platMouse.containsMouse ? theme.accentColor : theme.subTextColor
                 font.pixelSize: 10
+                Behavior on color { ColorAnimation { duration: 120 } }
             }
             MouseArea {
                 id: platMouse
@@ -254,10 +269,15 @@ Rectangle {
                 anchors.centerIn: parent
                 name: row.favState ? "heart-filled" : "heart"
                 iconSize: 16
-                iconColor: row.favState ? "#ff4d4f" : theme.subTextColor
+                iconColor: row.favState ? "#ff4d4f"
+                         : (heartHover.containsMouse ? theme.textColor : theme.subTextColor)
+                Behavior on iconColor { ColorAnimation { duration: 110 } }
             }
             MouseArea {
+                id: heartHover
                 anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
                 onClicked: library.toggleFavorite(row.song)
             }
         }

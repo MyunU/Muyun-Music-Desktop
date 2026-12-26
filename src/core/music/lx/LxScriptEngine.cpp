@@ -12,6 +12,7 @@
 #include <QRandomGenerator>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QRegularExpression>
 #include <QDebug>
 
 #include <zlib.h>
@@ -1210,9 +1211,17 @@ QVariantMap LxScriptEngine::parseScriptMeta(const QString &code)
 bool LxScriptEngine::looksLikeLxScript(const QString &code)
 {
     if (code.trimmed().isEmpty()) return false;
-    // 新协议三特征，命中任一即认为是新版脚本
+    // 新协议特征，命中任一即认为是新版脚本。
+    // ⚠ 不能只认裸文本：混淆/压缩过的脚本（如 hebijunge/musicfree-plugins 的 lx.plugin.js）
+    //   会把 `globalThis.lx` 写成 `globalThis["lx"]`，EVENT_NAMES / on / send 也被藏进
+    //   字符串表（明文里一个都搜不到）。所以这里按语法形态匹配常见等价写法。
     if (code.contains(QStringLiteral("EVENT_NAMES"))) return true;
-    if (code.contains(QStringLiteral("globalThis.lx"))) return true;
+    static const QRegularExpression rxGlobalLx(QStringLiteral(
+        R"(globalThis\s*(?:\?\.|\.)\s*lx\b|globalThis\s*\[\s*['"`]lx['"`]\s*\])"));
+    if (rxGlobalLx.match(code).hasMatch()) return true;
+    static const QRegularExpression rxLxDotted(QStringLiteral(
+        R"(\blx\s*(?:\?\.|\.)\s*(?:EVENT_NAMES|on|send|request|utils)\b)"));
+    if (rxLxDotted.match(code).hasMatch()) return true;
     return code.contains(QStringLiteral("lx.on")) && code.contains(QStringLiteral("inited"));
 }
 
@@ -1301,6 +1310,7 @@ bool LxScriptEngine::loadScript(const QString &path, QString *error)
     // 执行同步初始化产生的微任务/定时器，等待 send('inited')。
     // 部分脚本的 inited 依赖异步 HTTP 回调或 setTimeout（先 request/延时 再 send），
     // 需循环驱动直到就绪；既没有待办微任务、也没有待触发的定时器才可能提前退出。
+    bool idleExit = false;   // 既无微任务也无定时器就退出 → 不是超时，是脚本没调 send('inited')
     {
         QElapsedTimer timer;
         timer.start();
@@ -1328,6 +1338,7 @@ bool LxScriptEngine::loadScript(const QString &path, QString *error)
                 else
                     QThread::msleep(1);
             } else {
+                idleExit = true;
                 break;   // 彻底没事可做
             }
         }
@@ -1361,7 +1372,9 @@ bool LxScriptEngine::loadScript(const QString &path, QString *error)
 
     if (!m_inited) {
         if (m_initError.isEmpty())
-            m_initError = QStringLiteral("脚本初始化超时（未调用 send('inited')）");
+            m_initError = idleExit
+                ? QStringLiteral("脚本未调用 send('inited')，不是新版 globalThis.lx 音源脚本")
+                : QStringLiteral("脚本初始化超时（未调用 send('inited')）");
         if (error) *error = m_initError;
         return false;
     }

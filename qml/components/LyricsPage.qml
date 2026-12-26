@@ -405,10 +405,12 @@ Item {
                                 id: classicTip
                                 anchors.bottom: parent.top
                                 anchors.bottomMargin: 6
-                                width: classicTipText.width + 8
+                                width: classicTipText.width + 12
                                 height: classicTipText.height + 6
-                                radius: 4
-                                color: "#cc333333"
+                                radius: 6
+                                color: "#dd1b1f27"
+                                border.width: 1
+                                border.color: Qt.rgba(1, 1, 1, 0.14)
                                 visible: false
                                 Text {
                                     id: classicTipText
@@ -430,10 +432,39 @@ Item {
                         Item { Layout.fillWidth: true }
                         IconButton { name: "prev"; iconSize: 20; onClicked: player.previous() }
                         Rectangle {
-                            Layout.preferredWidth: 46; Layout.preferredHeight: 46; radius: 23; color: theme.accentColor
+                            Layout.preferredWidth: 46; Layout.preferredHeight: 46; radius: 23
+                            color: "transparent"
+                            // 外圈柔光
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: -4
+                                radius: 27
+                                z: -1
+                                color: Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b,
+                                               classicPlayMa.containsMouse ? 0.30 : 0.16)
+                                Behavior on color { ColorAnimation { duration: 150 } }
+                            }
+                            // 渐变底
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 23
+                                gradient: Gradient {
+                                    orientation: Gradient.Vertical
+                                    GradientStop {
+                                        position: 0.0
+                                        color: Qt.lighter(theme.accentColor, classicPlayMa.containsMouse ? 1.28 : 1.12)
+                                    }
+                                    GradientStop {
+                                        position: 1.0
+                                        color: classicPlayMa.containsMouse ? theme.accentColor
+                                                                           : Qt.darker(theme.accentColor, 1.08)
+                                    }
+                                }
+                            }
                             Icon { anchors.centerIn: parent; name: player.isPlaying ? "pause" : "play"
                                    iconSize: 20; iconColor: "white" }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            MouseArea { id: classicPlayMa
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         hoverEnabled: true
                                         onClicked: player.togglePlay() }
                         }
@@ -897,10 +928,12 @@ Item {
                                 id: amllTip
                                 anchors.bottom: parent.top
                                 anchors.bottomMargin: 6
-                                width: amllTipText.width + 8
+                                width: amllTipText.width + 12
                                 height: amllTipText.height + 6
-                                radius: 4
-                                color: "#cc333333"
+                                radius: 6
+                                color: "#dd1b1f27"
+                                border.width: 1
+                                border.color: Qt.rgba(1, 1, 1, 0.14)
                                 visible: false
                                 Text {
                                     id: amllTipText
@@ -919,10 +952,38 @@ Item {
                         IconButton { name: "prev"; iconSize: 24; onClicked: player.previous() }
                         Rectangle {
                             Layout.preferredWidth: 52; Layout.preferredHeight: 52; radius: 26
-                            color: theme.dark ? "#2a2a2a" : "#e5e5e5"
+                            color: "transparent"
+                            // 外圈柔光
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: -5
+                                radius: 31
+                                z: -1
+                                color: Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b,
+                                               amllPlayMa.containsMouse ? 0.30 : 0.16)
+                                Behavior on color { ColorAnimation { duration: 150 } }
+                            }
+                            // 渐变底
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 26
+                                gradient: Gradient {
+                                    orientation: Gradient.Vertical
+                                    GradientStop {
+                                        position: 0.0
+                                        color: Qt.lighter(theme.accentColor, amllPlayMa.containsMouse ? 1.28 : 1.12)
+                                    }
+                                    GradientStop {
+                                        position: 1.0
+                                        color: amllPlayMa.containsMouse ? theme.accentColor
+                                                                        : Qt.darker(theme.accentColor, 1.08)
+                                    }
+                                }
+                            }
                             Icon { anchors.centerIn: parent; name: player.isPlaying ? "pause" : "play"
-                                   iconSize: 24; iconColor: theme.textColor }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                   iconSize: 24; iconColor: "white" }
+                            MouseArea { id: amllPlayMa
+                                        anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         hoverEnabled: true
                                         onClicked: player.togglePlay() }
                         }

@@ -78,9 +78,14 @@ public:
     /**
      * @brief 是不是**新版**（globalThis.lx）音源脚本
      *
-     * 只认新协议：EVENT_NAMES / globalThis.lx + inited。旧格式（脚本侧 registerSource、
-     * userApi 宿主环境）我们从来没实现过——旧脚本执行即 ReferenceError，与其让它
-     * 报一堆看不懂的错，不如导入时就明说"仅支持新版格式"。
+     * 只认新协议：EVENT_NAMES / globalThis.lx（含 globalThis["lx"] 这类被混淆器改写过的
+     * 等价写法）+ inited。旧格式（脚本侧 registerSource、userApi 宿主环境）我们从来没
+     * 实现过——旧脚本执行即 ReferenceError，与其让它报一堆看不懂的错，不如导入时就明说
+     * "仅支持新版格式"。
+     *
+     * 注意：这只是**文本启发式预检**，强混淆脚本可能把这里的全部特征都藏起来（字符串表）；
+     * 所以调用方（导入 / --test-lxsource）在未命中时不应直接判死，最终判定以
+     * loadScript() 的 QuickJS 真加载（等到 send('inited')）为准。
      */
     static bool looksLikeLxScript(const QString &code);
 

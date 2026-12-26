@@ -54,6 +54,8 @@ class SettingsController : public QObject
     Q_PROPERTY(QString exitAction READ exitAction WRITE setExitAction NOTIFY exitActionChanged)
     /// 全屏播放界面样式："classic" 经典 / "amll" Apple Music / "mineradio" 舞台
     Q_PROPERTY(QString playerStyle READ playerStyle WRITE setPlayerStyle NOTIFY playerStyleChanged)
+    /// 启动时后台预热舞台播放页（mineradio 样式，隐藏预加载；默认开）
+    Q_PROPERTY(bool stagePrewarm READ stagePrewarm WRITE setStagePrewarm NOTIFY stagePrewarmChanged)
     /// 全屏歌词页是否显示翻译（默认开）
     Q_PROPERTY(bool lyricTranslation READ lyricTranslation WRITE setLyricTranslation NOTIFY lyricSettingsChanged)
     /// 全屏歌词页是否显示罗马音（默认关）
@@ -127,6 +129,8 @@ public:
     // ---- 播放界面样式 ----
     QString playerStyle() const { return m_playerStyle; }
     void setPlayerStyle(const QString &style);
+    bool stagePrewarm() const { return m_stagePrewarm; }
+    void setStagePrewarm(bool v);
 
     // ---- 歌词显示选项 ----
     bool lyricTranslation() const { return m_lyricTranslation; }
@@ -164,6 +168,7 @@ signals:
     void lxLoadingChanged();
     void exitActionChanged();
     void playerStyleChanged();
+    void stagePrewarmChanged();
     void lyricSettingsChanged();
     void embedChanged();
     /// 窗口外观（毛玻璃开关 / 双区透明度）任一变化都发这个，main.cpp 一处接线就够
@@ -211,6 +216,7 @@ private:
     QHash<quint64, PendingLxImport> m_pendingLxImports;
     QString m_exitAction = QStringLiteral("ask");
     QString m_playerStyle = QStringLiteral("amll");
+    bool m_stagePrewarm = true;
     bool m_lyricTranslation = true;
     bool m_lyricRoman = false;
     bool m_embedCover = true;

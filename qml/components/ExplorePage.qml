@@ -91,29 +91,59 @@ Item {
                 }
             }
 
+            Rectangle {
+                visible: true
+                Layout.preferredWidth: 4
+                Layout.preferredHeight: 18
+                Layout.alignment: Qt.AlignVCenter
+                radius: 2
+                color: theme.accentColor
+            }
+
             Text {
                 text: "歌单广场"
                 color: theme.textColor
-                font.pixelSize: 20
+                font.pixelSize: 22
                 font.bold: true
+                font.letterSpacing: 0.3
             }
             Item { Layout.fillWidth: true }
             Repeater {
                 model: [{ id: "hot", name: "最热" }, { id: "new", name: "最新" }]
                 delegate: Rectangle {
                     required property var modelData
-                    height: 28
-                    width: orderText.width + 24
-                    radius: 14
-                    color: page.order === modelData.id ? theme.accentColor : theme.hoverColor
+                    height: 30
+                    width: orderText.width + 26
+                    radius: 15
+                    color: page.order === modelData.id ? theme.accentColor
+                                                        : (orderHover.containsMouse ? theme.hoverColor : theme.cardColor)
+                    border.width: 1
+                    border.color: page.order === modelData.id ? "transparent"
+                                : (orderHover.containsMouse ? theme.accentColor : theme.borderColor)
+                    Behavior on border.color { ColorAnimation { duration: 120 } }
+                    // 选中态渐变
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: parent.radius
+                        visible: page.order === modelData.id
+                        gradient: Gradient {
+                            orientation: Gradient.Horizontal
+                            GradientStop { position: 0.0; color: Qt.lighter(theme.accentColor, 1.16) }
+                            GradientStop { position: 1.0; color: theme.accentColor }
+                        }
+                    }
                     Text {
                         id: orderText
+                        z: 1
                         anchors.centerIn: parent
                         text: modelData.name
                         color: page.order === modelData.id ? "white" : theme.textColor
                         font.pixelSize: 12
+                        font.weight: page.order === modelData.id ? Font.DemiBold : Font.Normal
                     }
                     MouseArea {
+                        id: orderHover
+                        z: 2
                         hoverEnabled: true
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
@@ -140,20 +170,39 @@ Item {
                     model: page.allTags
                     delegate: Rectangle {
                         required property var modelData
-                        height: 28
-                        width: tagText.width + 22
-                        radius: 14
-                        color: page.cat === modelData ? theme.accentColor : theme.cardColor
-                        border.color: page.cat === modelData ? theme.accentColor : theme.borderColor
+                        readonly property bool sel: page.cat === modelData
+                        height: 30
+                        width: tagText.width + 26
+                        radius: 15
+                        color: sel ? theme.accentColor : theme.cardColor
+                        border.color: sel ? "transparent"
+                                    : (tagHover.containsMouse ? theme.accentColor : theme.borderColor)
                         border.width: 1
+                        Behavior on border.color { ColorAnimation { duration: 120 } }
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: parent.radius
+                            visible: sel
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: Qt.lighter(theme.accentColor, 1.16) }
+                                GradientStop { position: 1.0; color: theme.accentColor }
+                            }
+                        }
                         Text {
                             id: tagText
+                            z: 1
                             anchors.centerIn: parent
                             text: modelData
-                            color: page.cat === modelData ? "white" : theme.subTextColor
+                            color: sel ? "white"
+                                 : (tagHover.containsMouse ? theme.accentColor : theme.subTextColor)
                             font.pixelSize: 12
+                            font.weight: sel ? Font.DemiBold : Font.Normal
+                            Behavior on color { ColorAnimation { duration: 120 } }
                         }
                         MouseArea {
+                            id: tagHover
+                            z: 2
                             hoverEnabled: true
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -199,9 +248,11 @@ Item {
                     Rectangle {
                         width: parent.width
                         height: width
-                        radius: 10
+                        radius: 12
                         color: theme.cardColor
                         clip: true
+                        scale: plMouse.containsMouse ? 1.03 : 1.0
+                        Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
                         Image {
                             anchors.fill: parent
@@ -219,14 +270,24 @@ Item {
                             visible: !(modelData.cover || "")
                         }
 
+                        // 悬停：轻压暗 + 居中播放圆钮
                         Rectangle {
                             anchors.fill: parent
-                            color: "#55000000"
+                            radius: 12
+                            color: "#4d000000"
+                            visible: plMouse.containsMouse
+                        }
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 46
+                            height: 46
+                            radius: 23
+                            color: theme.accentColor
                             visible: plMouse.containsMouse
                             Icon {
                                 anchors.centerIn: parent
                                 name: "play"
-                                iconSize: 26
+                                iconSize: 20
                                 iconColor: "#ffffff"
                             }
                         }
@@ -235,10 +296,10 @@ Item {
                         Rectangle {
                             anchors.right: parent.right
                             anchors.top: parent.top
-                            anchors.margins: 6
-                            width: cntText.width + 14
-                            height: 18
-                            radius: 9
+                            anchors.margins: 7
+                            width: cntText.width + 16
+                            height: 20
+                            radius: 10
                             color: "#99000000"
                             visible: (modelData.playCount || 0) > 0
                             Text {
@@ -254,11 +315,12 @@ Item {
                     Text {
                         width: parent.width
                         text: modelData.name || ""
-                        color: theme.textColor
-                        font.pixelSize: 12
+                        color: plMouse.containsMouse ? theme.accentColor : theme.textColor
+                        font.pixelSize: 13
                         wrapMode: Text.Wrap
                         maximumLineCount: 2
                         elide: Text.ElideRight
+                        Behavior on color { ColorAnimation { duration: 120 } }
                     }
                 }
 

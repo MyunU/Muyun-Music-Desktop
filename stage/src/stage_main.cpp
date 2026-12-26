@@ -63,6 +63,8 @@ static std::string g_gpuMode = "hardware";      // --gpu-mode=hardware|nodc|nocp
 static std::atomic<bool> g_glProbeArmed{false}; // bug1：页面 ready 后只做一次 WebGL 渲染器探测
 static std::atomic<bool> g_fpsProbeArmed{false}; // 卡顿诊断：页面 ready 后采样一次 rAF 帧间隔
 static bool g_fpsProbeOn = false;               // 环境变量 MUYUN_STAGE_FPS_PROBE=1 时开启
+static bool g_startHidden = false;              // --hidden=1：预热启动，先不显示窗口，等主程序发 vis on
+static bool g_visible = true;                   // 壳窗当前是否应显示（vis/show/hide 控制）
 
 static std::string WideToUtf8(const wchar_t* w) {
     if (!w || !*w) return {};
@@ -100,8 +102,13 @@ static void PostQuit(int code, const char* tag = "?") {
 
 // ---------- 调试日志（--log <path> 开启；写文件 + 立即 flush） ----------
 static FILE* g_log = nullptr;
+static ULONGLONG g_startTick = 0;
+static ULONGLONG ElapsedMs() {
+    return g_startTick ? (GetTickCount64() - g_startTick) : 0;
+}
 static void SLog(const char* fmt, ...) {
     if (!g_log) return;
+    fprintf(g_log, "[+%llums] ", (unsigned long long)ElapsedMs());
     va_list ap; va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
     va_end(ap);
@@ -122,6 +129,7 @@ static void SLog(const char* fmt, ...) {
 static FILE* g_diag = nullptr;
 static void D(const char* fmt, ...) {
     if (!g_diag) return;
+    fprintf(g_diag, "[+%llums] ", (unsigned long long)ElapsedMs());
     va_list ap; va_start(ap, fmt);
     vfprintf(g_diag, fmt, ap);
     va_end(ap);
@@ -181,17 +189,23 @@ static void DeliverToPage(const std::string& json) {
             muyun::jsonGetNumber(json,"x",x); muyun::jsonGetNumber(json,"y",y);
             muyun::jsonGetNumber(json,"w",w); muyun::jsonGetNumber(json,"h",h);
             muyun::jsonGetNumber(json,"fs",fs);
-            SetWindowPos(g_hwnd, HWND_TOP, (int)x, (int)y, (int)w, (int)h,
-                         SWP_NOACTIVATE | (fs ? SWP_SHOWWINDOW : 0));
+            // 不带 SWP_SHOWWINDOW：预热隐藏态下主窗进全屏/改尺寸不能把舞台窗意外显示出来
+            SetWindowPos(g_hwnd, HWND_TOP, (int)x, (int)y, (int)w, (int)h, SWP_NOACTIVATE);
             return;
         }
-        if (cmd == "show")  { ShowWindow(g_hwnd, SW_SHOWNA); if (g_controller) g_controller->put_IsVisible(TRUE); SetWindowPos(g_hwnd, HWND_TOP, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); return; }
-        if (cmd == "hide")  { ShowWindow(g_hwnd, SW_HIDE); if (g_controller) g_controller->put_IsVisible(FALSE); return; }
+        if (cmd == "show")  { g_visible = true; ShowWindow(g_hwnd, SW_SHOWNA); if (g_controller) g_controller->put_IsVisible(TRUE); SetWindowPos(g_hwnd, HWND_TOP, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); return; }
+        if (cmd == "hide")  { g_visible = false; ShowWindow(g_hwnd, SW_HIDE); if (g_controller) g_controller->put_IsVisible(FALSE); return; }
         if (cmd == "vis") {
             // 主程序可见性联动：隐藏时停渲染并让页面 document.hidden=true → 引擎 deep-sleep
             double on = 0; muyun::jsonGetNumber(json, "on", on);
-            if (g_controller) g_controller->put_IsVisible(on ? TRUE : FALSE);
-            ShowWindow(g_hwnd, on ? SW_SHOWNA : SW_HIDE);
+            g_visible = (on != 0);
+            if (g_controller) g_controller->put_IsVisible(g_visible ? TRUE : FALSE);
+            if (g_visible) {
+                ShowWindow(g_hwnd, SW_SHOWNA);
+                SetWindowPos(g_hwnd, HWND_TOP, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+            } else {
+                ShowWindow(g_hwnd, SW_HIDE);
+            }
             return;
         }
         if (cmd == "quit")  { PostQuit(0, "cmd-quit"); return; }
@@ -323,6 +337,61 @@ static void RemoveDirectoryTree(const std::wstring& dir) {
     op.pFrom = tmp.c_str();
     op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
     SHFileOperationW(&op);           // 返回值非 0 忽略: 缓存删除失败不该阻断启动
+}
+
+// ---------- Web 资源指纹（只在资源变化时才清 WebView2 缓存） ----------
+// 以前每次启动都清 Cache + Code Cache（实测 ~187ms，且 V8 得重新编译全部模块）。
+// 现在按 web 目录里资源文件（路径/大小/修改时间）算指纹并与上次比对：
+// 变了才清（仍然杜绝旧 engine.js），没变就保留缓存，启动更快。
+static unsigned long long fprintFnv(unsigned long long h, const void* data, size_t n) {
+    const unsigned char* p = (const unsigned char*)data;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+static void fprintDir(const std::wstring& dir, const std::wstring& base, unsigned long long& h) {
+    WIN32_FIND_DATAW fd{};
+    std::wstring pat = dir + L"\\*";
+    HANDLE f = FindFirstFileW(pat.c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring full = dir + L"\\" + fd.cFileName;
+        const std::wstring rel = base.empty() ? std::wstring(fd.cFileName) : base + L"/" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (_wcsicmp(fd.cFileName, L"covers") == 0) continue;   // 封面缓存随歌曲变化
+            fprintDir(full, rel, h);
+        } else {
+            if (_wcsicmp(fd.cFileName, L"track.bin") == 0 || _wcsicmp(fd.cFileName, L"track.bin.tmp") == 0)
+                continue;                                           // 当前歌曲音频，随切歌变化
+            const std::string relU = WideToUtf8(rel.c_str());
+            h = fprintFnv(h, relU.data(), relU.size());
+            h = fprintFnv(h, &fd.nFileSizeLow, sizeof(fd.nFileSizeLow));
+            h = fprintFnv(h, &fd.ftLastWriteTime, sizeof(fd.ftLastWriteTime));
+        }
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+static std::string webAssetFingerprint(const std::wstring& webDir) {
+    unsigned long long h = 1469598103934665603ULL;
+    fprintDir(webDir, L"", h);
+    char buf[32];
+    sprintf_s(buf, "%016llx", h);
+    return buf;
+}
+static std::string readSmallText(const std::wstring& path) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return {};
+    char buf[64] = {};
+    const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    return std::string(buf, n);
+}
+static void writeSmallText(const std::wstring& path, const std::string& s) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
+        fwrite(s.data(), 1, s.size(), f);
+        fclose(f);
+    }
 }
 
 // bug1 (2026-10-24 轮): 手写 ICoreWebView2EnvironmentOptions 实现 (全接口链).
@@ -566,13 +635,24 @@ static bool InitWebView(HWND hwnd) {
     SLog("CreateEnv begin data=%ls", data.c_str());
     // #5 WebView2 磁盘缓存会在版本更新后继续喂旧 engine.js，表现为"代码改了但现象不变"。
     //   Chromium 对 ES 模块的默认缓存策略非常激进（无 max-age 时按 30 天处理），
-    //   虚拟主机映射下的本地文件也走 HTTP 缓存规则。每次启动前清掉 Cache 目录，
-    //   localStorage（滚放 enabled / 序列 / 停留秒数）在 Local Storage/ 下，不受影响。
+    //   虚拟主机映射下的本地文件也走 HTTP 缓存规则。
+    //   按 web 资源指纹决定是否清：资源变了 → 清 Cache + Code Cache（与以前行为一致，绝不喂旧代码）；
+    //   没变 → 保留缓存与 V8 Code Cache，省掉每次启动 ~190ms 的删除与重新编译。
+    //   localStorage（滚放 enabled / 序列 / 停留秒数 / 节拍缓存）在 Local Storage/ 下，不受影响。
     {
-        std::wstring cacheDir = data + L"\\EBWebView\\Default\\Cache";
-        RemoveDirectoryTree(cacheDir);
-        // Code Cache (ES 模块专用) 也一并清
-        RemoveDirectoryTree(data + L"\\EBWebView\\Default\\Code Cache");
+        const std::string sig = webAssetFingerprint(g_webDir);
+        const std::wstring stampPath = data + L"\\web_cache_sig.txt";
+        const std::string prev = readSmallText(stampPath);
+        if (sig != prev) {
+            ULONGLONG tCache = GetTickCount64();
+            RemoveDirectoryTree(data + L"\\EBWebView\\Default\\Cache");
+            RemoveDirectoryTree(data + L"\\EBWebView\\Default\\Code Cache");
+            writeSmallText(stampPath, sig);
+            SLog("cache cleared (web assets changed) took %llums sig=%s",
+                 (unsigned long long)(GetTickCount64() - tCache), sig.c_str());
+        } else {
+            SLog("cache kept (web assets unchanged sig=%s)", sig.c_str());
+        }
     }
 
     // #5 bug3 (2026-10-24): N卡 ShadowPlay / Xbox Game Bar 等 DXGI Desktop Duplication
@@ -698,7 +778,7 @@ HRESULT CtrlCb::Invoke(HRESULT res, ICoreWebView2Controller* ctrl) {
 
     RECT rc; GetClientRect(g_hwnd, &rc);
     g_controller->put_Bounds(rc);
-    g_controller->put_IsVisible(TRUE);
+    g_controller->put_IsVisible(g_visible ? TRUE : FALSE);
 
     std::wstring url = g_startUrl.empty()
         ? std::wstring(L"https://muyunstage.local/index.html") : Utf8ToWide(g_startUrl);
@@ -828,6 +908,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    g_startTick = GetTickCount64();
     // 高 DPI：物理像素坐标由主程序算好传入
     if (HMODULE u = GetModuleHandleW(L"user32.dll")) {
         typedef BOOL (WINAPI* Fn)(HANDLE);
@@ -866,8 +947,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         else if (k == "--probe-delay") g_probeDelayMs = (int)std::stol(v);
         else if (k == "--ev-retries")  g_evRetries = (int)std::stol(v);
         else if (k == "--gpu-mode")    g_gpuMode   = v;
+        else if (k == "--hidden")      g_startHidden = (v != "0");
         else if (k == "--log")       fopen_s(&g_log, v.c_str(), "w");
     }
+    g_visible = !g_startHidden;
     SLog("args parsed: cmdPipe=%d webDir=%d owner=%s parent=%lu bounds=%ld,%ld,%ld,%ld probeLen=%zu gpuMode=%s",
          (int)g_cmdPipeName.empty(), (int)g_webDir.empty(), ownerStr.c_str(), parent,
          bx, by, bw, bh, g_probeJs.size(), g_gpuMode.c_str());
@@ -906,7 +989,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
             SetWindowLongPtrW(g_hwnd, GWLP_HWNDPARENT, (LONG_PTR)owner);
         }
     }
-    ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    if (g_visible) ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    SLog("window created%s", g_visible ? "+shown" : " (hidden)");
 
     // 事件管道（连主程序的服务端；后台线程重试，不阻塞 UI）
     if (!g_evPipeName.empty()) {
@@ -937,6 +1021,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         if (g_diag) { fclose(g_diag); g_diag = nullptr; }
         return 8;
     }
+    SLog("InitWebView returned");
 
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0)) {

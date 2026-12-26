@@ -151,6 +151,7 @@ PlayerController::PlayerController(QObject *parent) : QObject(parent)
             });
     connect(m_engine, &PlayerEngine::endOfMedia, this, &PlayerController::onEndOfMedia);
     connect(m_engine, &PlayerEngine::errorOccurred, this, &PlayerController::onEngineError);
+    connect(m_engine, &PlayerEngine::playbackSourceChanged, this, &PlayerController::audioPathChanged);
     // 音效管线接管/回退 → 通知 UI（入口高亮、面板状态行）
     connect(m_engine, &PlayerEngine::effectsRuntimeChanged, this,
             [this]() { emit effectsRuntimeChanged(); emit isPlayingChanged(); });
@@ -1129,8 +1130,6 @@ void PlayerController::next()
 void PlayerController::previous()
 {
     if (m_playlist.isEmpty()) return;
-    // 播放超过 3 秒时，上一首先回到开头
-    if (m_engine->position() > 3000) { seek(0); return; }
     const int idx = m_playMode == PlayMode::Shuffle
                         ? prevShuffleIndex()
                         : qMax(0, m_currentIndex - 1);

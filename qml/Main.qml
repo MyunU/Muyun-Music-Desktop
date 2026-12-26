@@ -269,6 +269,7 @@ Window {
             IconButton {
                 name: "window-min"
                 iconSize: 15
+                hoverRadius: 8
                 Layout.preferredWidth: 36
                 Layout.preferredHeight: 28
                 // 根因修复（2026-11-01）：showMinimized() 走 SW_MINIMIZE（不激活），任务栏
@@ -280,6 +281,7 @@ Window {
             IconButton {
                 name: root.maximized ? "window-restore" : "window-max"   // 已最大化时给"还原"图标，别让人以为按错了
                 iconSize: 13
+                hoverRadius: 8
                 Layout.preferredWidth: 36
                 Layout.preferredHeight: 28
                 onClicked: root.toggleMaximize()
@@ -287,7 +289,9 @@ Window {
             IconButton {
                 name: "window-close"
                 iconSize: 14
-                hoverColor: theme.accentColor
+                hoverColor: "white"
+                hoverBg: "#e81123"
+                hoverRadius: 8
                 Layout.preferredWidth: 36
                 Layout.preferredHeight: 28
                 // 走 onClosing：按用户设置分流（询问/最小化到托盘/直接退出）
@@ -331,6 +335,18 @@ Window {
             // 贴边态卡片是压在屏幕最外沿上的，这时 1px 描边就是屏幕边上一圈"白框"
             border.width: (theme.glass && !root.edgeFlush) ? 1 : 0
             border.color: theme.borderColor
+
+            // 极淡的竖向光泽：顶部提亮、底部压暗，让侧栏看起来像一块有厚度的玻璃
+            Rectangle {
+                anchors.fill: parent
+                radius: parent.radius
+                gradient: Gradient {
+                    orientation: Gradient.Vertical
+                    GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.045) }
+                    GradientStop { position: 0.4; color: "transparent" }
+                    GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.05) }
+                }
+            }
 
             ColumnLayout {
                 anchors.fill: parent
@@ -408,6 +424,17 @@ Window {
                 border.color: theme.borderColor
                 z: 10
 
+                // 顶部微光，与侧栏/播放条保持同一材质语言
+                Rectangle {
+                    anchors.fill: parent
+                    radius: parent.radius
+                    gradient: Gradient {
+                        orientation: Gradient.Vertical
+                        GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.045) }
+                        GradientStop { position: 0.55; color: "transparent" }
+                    }
+                }
+
                 RowLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 16
@@ -417,9 +444,10 @@ Window {
                     // 平台选择
                     ComboBox {
                         id: platformBox
-                        Layout.preferredWidth: 96
-                        Layout.preferredHeight: 32
+                        Layout.preferredWidth: 100
+                        Layout.preferredHeight: 34
                         model: ["全部平台"]
+                        HoverHandler { id: platformHover }
                         function syncFromPlatform() {
                             var opts = searcher.platformOptions()
                             var want = searcher.platform.length === 0 ? "all" : searcher.platform
@@ -444,41 +472,60 @@ Window {
                         }
                         contentItem: Text {
                             text: platformBox.currentText
-                            color: theme.textColor
+                            color: platformHover.hovered || platformBox.popup.visible
+                                   ? theme.textColor : theme.subTextColor
                             font.pixelSize: 12
-                            leftPadding: 10
+                            leftPadding: 12
                             verticalAlignment: Text.AlignVCenter
                             elide: Text.ElideRight
+                            Behavior on color { ColorAnimation { duration: 120 } }
                         }
                         background: Rectangle {
-                            radius: 16
-                            color: theme.bgColor
-                            border.color: theme.borderColor
+                            radius: 17
+                            color: platformBox.popup.visible ? theme.hoverColor : theme.bgColor
+                            border.color: platformBox.popup.visible ? theme.accentColor
+                                        : (platformHover.hovered ? theme.subTextColor : theme.borderColor)
                             border.width: 1
+                            Behavior on border.color { ColorAnimation { duration: 120 } }
                         }
-                        indicator: Text {
-                            x: platformBox.width - 20
+                        indicator: Icon {
+                            x: platformBox.width - 24
                             y: platformBox.height / 2 - height / 2
-                            text: "▾"
-                            color: theme.subTextColor
-                            font.pixelSize: 10
+                            name: "chevron-down"
+                            iconSize: 11
+                            iconColor: platformHover.hovered ? theme.textColor : theme.subTextColor
+                            Behavior on iconColor { ColorAnimation { duration: 120 } }
                         }
                     }
 
                     // 搜索框
                     Rectangle {
                         id: searchBox
-                        Layout.preferredWidth: 300
-                        Layout.preferredHeight: 32
-                        radius: 16
+                        Layout.preferredWidth: 320
+                        Layout.preferredHeight: 34
+                        radius: 17
                         // #31-①：hover 描边提亮、聚焦时浅 accent 底 + accent 描边
                         color: searchInput.activeFocus
                                ? Qt.rgba(theme.accentColor.r, theme.accentColor.g,
-                                         theme.accentColor.b, 0.06)
+                                         theme.accentColor.b, 0.07)
                                : theme.bgColor
                         border.color: searchInput.activeFocus ? theme.accentColor
                                      : (searchHover.containsMouse ? theme.subTextColor : theme.borderColor)
                         border.width: 1
+                        Behavior on border.color { ColorAnimation { duration: 120 } }
+
+                        // 聚焦光晕（描边外一圈极淡 accent，提示当前焦点）
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.margins: -3
+                            radius: parent.radius + 3
+                            color: "transparent"
+                            border.width: 2
+                            border.color: Qt.rgba(theme.accentColor.r, theme.accentColor.g,
+                                                  theme.accentColor.b, 0.22)
+                            visible: searchInput.activeFocus
+                            z: -1
+                        }
 
                         // hover 检测（声明在 RowLayout 之前 → 处于下层，不拦截 TextInput 点击）
                         MouseArea {
@@ -988,7 +1035,14 @@ Window {
                         Layout.preferredHeight: 40
                         visible: player.currentSong.name.length > 0
                         clip: true
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 10
+                            color: lyricHover.containsMouse ? theme.hoverColor : "transparent"
+                            Behavior on color { ColorAnimation { duration: 120 } }
+                        }
                         MouseArea {
+                            id: lyricHover
                             hoverEnabled: true
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -1027,6 +1081,13 @@ Window {
                     ToolbarIcon { glyph: "clock"; tip: "最近播放"; onClicked: goPage("recent") }
                     ToolbarIcon { glyph: "download"; tip: "下载管理"; onClicked: downloadDrawer.open() }
                     ToolbarIcon { glyph: "cast"; tip: "音源切换"; onClicked: sourceDrawer.open() }
+                    Rectangle {
+                        Layout.preferredWidth: 1
+                        Layout.preferredHeight: 18
+                        Layout.leftMargin: 2
+                        Layout.rightMargin: 2
+                        color: theme.borderColor
+                    }
                     ToolbarIcon {
                         glyph: theme.dark ? "moon" : "sun"
                         tip: "切换主题"
@@ -1151,11 +1212,21 @@ Window {
             anchors.margins: 22
             spacing: 16
 
-            Text {
-                text: "新建歌单"
-                color: theme.textColor
-                font.pixelSize: 16
-                font.bold: true
+            RowLayout {
+                spacing: 8
+                Rectangle {
+                    Layout.preferredWidth: 4
+                    Layout.preferredHeight: 16
+                    Layout.alignment: Qt.AlignVCenter
+                    radius: 2
+                    color: theme.accentColor
+                }
+                Text {
+                    text: "新建歌单"
+                    color: theme.textColor
+                    font.pixelSize: 17
+                    font.bold: true
+                }
             }
 
             Rectangle {
@@ -1271,11 +1342,21 @@ Window {
         }
         contentItem: ColumnLayout {
             spacing: 14
-            Text {
-                text: "删除歌单"
-                color: theme.textColor
-                font.pixelSize: 15
-                font.bold: true
+            RowLayout {
+                spacing: 8
+                Rectangle {
+                    Layout.preferredWidth: 4
+                    Layout.preferredHeight: 16
+                    Layout.alignment: Qt.AlignVCenter
+                    radius: 2
+                    color: theme.accentColor
+                }
+                Text {
+                    text: "删除歌单"
+                    color: theme.textColor
+                    font.pixelSize: 16
+                    font.bold: true
+                }
             }
             Text {
                 text: "确定删除歌单「" + deletePlaylistDialog.pendingName + "」？\n歌单内的歌曲不会被删除，仅移除歌单。"
@@ -1493,11 +1574,21 @@ Window {
         }
         contentItem: ColumnLayout {
             spacing: 12
-            Text {
-                text: "退出暮云音乐？"
-                color: theme.textColor
-                font.pixelSize: 15
-                font.bold: true
+            RowLayout {
+                spacing: 8
+                Rectangle {
+                    Layout.preferredWidth: 4
+                    Layout.preferredHeight: 16
+                    Layout.alignment: Qt.AlignVCenter
+                    radius: 2
+                    color: theme.accentColor
+                }
+                Text {
+                    text: "退出暮云音乐？"
+                    color: theme.textColor
+                    font.pixelSize: 16
+                    font.bold: true
+                }
             }
             Text {
                 text: "最小化到托盘后播放不会中断，可随时从托盘图标恢复或退出。"
@@ -1648,8 +1739,20 @@ Window {
                     property bool isCurrent: index === player.currentIndex
                     property bool hovered: false   // 独立维护，避免删除按钮出现即消失的闪烁
                     width: queueList.width
-                    height: 52
-                    color: qItem.hovered ? theme.hoverColor : "transparent"
+                    height: 54
+                    color: qItem.isCurrent ? Qt.alpha(theme.accentColor, 0.12)
+                         : (qItem.hovered ? theme.hoverColor : "transparent")
+                    Behavior on color { ColorAnimation { duration: 110 } }
+
+                    // 当前播放项的左侧指示条
+                    Rectangle {
+                        visible: qItem.isCurrent
+                        anchors.left: parent.left
+                        anchors.leftMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 3; height: 20; radius: 2
+                        color: theme.accentColor
+                    }
 
                     RowLayout {
                         anchors.fill: parent
@@ -1661,7 +1764,7 @@ Window {
                         Rectangle {
                             Layout.preferredWidth: 36
                             Layout.preferredHeight: 36
-                            radius: 6
+                            radius: 8
                             color: theme.cardColor
                             clip: true
                             Image {

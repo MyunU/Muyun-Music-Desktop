@@ -93,8 +93,15 @@ HttpResponse HttpClient::execOnNetThread(const QString &url, const QByteArray &d
 {
     const bool useNetThread = m_netThread && m_netThread->isRunning()
                               && !s_shuttingDown.load();
-    if (!useNetThread) {
-        // 退出中/线程不可用：回退当前线程（局部 QNAM）。退出中无新投递，泵自身队列安全。
+    // ⚠ m_netThread 是 QThread 对象，亲和性（thread()）在**创建它的线程**（一般是主线程）：
+    //   invokeMethod(m_netThread, …) 实际把 lambda 投递到那个线程的队列，不是
+    //   MuyunNetThread 自己的事件循环。从该线程本身调用时 BlockingQueuedConnection
+    //   等于等自己 → 永久死锁（主线程直接 loadScript，脚本初始化里发 lx.request 就踩到，
+    //   --test-lxsource 一直卡在这里）。这种情况直接在当前线程执行，行为等价且不阻塞。
+    const bool onOwnerThread = !m_netThread
+                               || m_netThread->thread() == QThread::currentThread();
+    if (!useNetThread || onOwnerThread) {
+        // 退出中/线程不可用/调用方就是投递目标线程：回退当前线程（局部 QNAM）。
         QNetworkAccessManager nam;
         return execOp(&nam, url, data, isPost ? 1 : 0, opt);
     }

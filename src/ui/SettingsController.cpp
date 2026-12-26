@@ -93,6 +93,8 @@ SettingsController::SettingsController(LibraryController *library, QObject *pare
         QStringLiteral("general"), QStringLiteral("playerStyle"), QStringLiteral("amll")).toString();
     m_playerStyle = (style == QStringLiteral("classic") || style == QStringLiteral("mineradio"))
                         ? style : QStringLiteral("amll");
+    m_stagePrewarm = DocumentStore::instance()->readSync(
+        QStringLiteral("general"), QStringLiteral("stagePrewarm"), true).toBool();
 
     m_lyricTranslation = DocumentStore::instance()->readSync(
         QStringLiteral("general"), QStringLiteral("lyricTranslation"), true).toBool();
@@ -197,6 +199,15 @@ void SettingsController::setPlayerStyle(const QString &style)
     DocumentStore::instance()->write(QStringLiteral("general"),
                                      QStringLiteral("playerStyle"), s);
     emit playerStyleChanged();
+}
+
+void SettingsController::setStagePrewarm(bool v)
+{
+    if (m_stagePrewarm == v) return;
+    m_stagePrewarm = v;
+    DocumentStore::instance()->write(QStringLiteral("general"),
+                                     QStringLiteral("stagePrewarm"), v);
+    emit stagePrewarmChanged();
 }
 
 void SettingsController::setLyricTranslation(bool v)
@@ -644,12 +655,23 @@ bool SettingsController::importLxSourceFile(const QString &filePath)
     // 有效性校验：**只认新版 globalThis.lx 协议**（挡掉 404 页/无效 JS）。
     // 旧格式（脚本侧 registerSource / userApi 宿主环境）我们没有实现过 shim，
     // 放进去只会在用户机器上"导入成功、播放全挂"，所以这里直接说清楚。
+    //
+    // 文本特征预检只是"一眼假"的快速过滤：混淆/压缩过的脚本会把 globalThis.lx 写成
+    // globalThis["lx"]、把 EVENT_NAMES / on / send 藏进字符串表（如 hebijunge 的
+    // lx.plugin.js），明文里可能一个特征都搜不到。这类脚本不能直接判死——放行给下面
+    // QuickJS 真加载验证（loadScript 要等到脚本 send('inited') 才算通过），不是 LX 脚本
+    // 会在那里以"未调用 send('inited')"失败并回传原因。
     const QString trimmed = content.trimmed();
-    if (trimmed.isEmpty() || !LxScriptEngine::looksLikeLxScript(content)) {
-        const bool looksLegacy =
-            content.contains(QStringLiteral("registerSource"))
-            || content.contains(QStringLiteral("userApi"));
-        emit importFailed(looksLegacy
+    const bool hasNewFeature = LxScriptEngine::looksLikeLxScript(content);
+    const bool looksLegacy =
+        content.contains(QStringLiteral("registerSource"))
+        || content.contains(QStringLiteral("userApi"));
+    const bool looksMarkup = trimmed.startsWith(QLatin1Char('<'))     // HTML 错误页 / XML
+                             || trimmed.startsWith(QLatin1Char('{'))  // JSON 报错
+                             || trimmed.startsWith(QLatin1Char('['));
+    if (trimmed.isEmpty() || (looksLegacy && !hasNewFeature)
+        || (looksMarkup && !hasNewFeature)) {
+        emit importFailed(looksLegacy && !hasNewFeature
             ? QStringLiteral("暂不支持旧版音源脚本（registerSource / userApi），"
                              "请导入新版 globalThis.lx 格式的脚本")
             : QStringLiteral("不是有效的音源脚本（未识别到新版 globalThis.lx 特征）"));

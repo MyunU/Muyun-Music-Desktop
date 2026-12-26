@@ -214,6 +214,7 @@ public:
 
 signals:
     void currentSongChanged();
+    void audioPathChanged();   // 音频文件真正开始装载（转发 PlayerEngine::playbackSourceChanged）
     void isPlayingChanged();
     void isLoadingChanged();
     void positionChanged();

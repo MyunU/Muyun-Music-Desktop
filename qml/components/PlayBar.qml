@@ -22,6 +22,18 @@ Rectangle {
         visible: !theme.glass
     }
 
+    // 顶部微光：让播放条像一块略微鼓起的玻璃
+    Rectangle {
+        anchors.fill: parent
+        radius: parent.radius
+        gradient: Gradient {
+            orientation: Gradient.Vertical
+            GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.05) }
+            GradientStop { position: 0.35; color: "transparent" }
+            GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.06) }
+        }
+    }
+
     // 绑定 favoritesVersion，收藏变化立即刷新
     property bool favState: {
         library.favoritesVersion
@@ -76,32 +88,50 @@ Rectangle {
         property bool dragging: false
         anchors.left: parent.left
         anchors.right: parent.right
+        anchors.leftMargin: 18
+        anchors.rightMargin: 18
         anchors.top: parent.top
-        height: (hoverArea.containsMouse || progressTrack.dragging) ? 4 : 2
-        color: theme.borderColor
+        anchors.topMargin: 6
+        height: (hoverArea.containsMouse || progressTrack.dragging) ? 6 : 4
+        radius: height / 2
+        color: theme.glass
+               ? Qt.rgba(theme.textColor.r, theme.textColor.g, theme.textColor.b, 0.16)
+               : theme.borderColor
         visible: player.duration > 0
         Behavior on height { NumberAnimation { duration: 120 } }
 
         Rectangle {
-            width: player.duration > 0 ? parent.width * (player.position / player.duration) : 0
+            width: player.duration > 0
+                   ? parent.width * Math.max(0, Math.min(1, player.position / player.duration)) : 0
             height: parent.height
-            color: theme.accentColor
+            radius: parent.radius
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: Qt.lighter(theme.accentColor, 1.28) }
+                GradientStop { position: 1.0; color: theme.accentColor }
+            }
         }
 
         Rectangle {
-            x: player.duration > 0 ? parent.width * (player.position / player.duration) - width / 2 : 0
+            x: (player.duration > 0
+                ? parent.width * Math.max(0, Math.min(1, player.position / player.duration)) : 0) - width / 2
             anchors.verticalCenter: parent.verticalCenter
-            width: 10; height: 10; radius: 5
+            width: 12; height: 12; radius: 6
             color: "white"
+            border.width: 2
+            border.color: theme.accentColor
             visible: hoverArea.containsMouse || progressTrack.dragging
+            scale: progressTrack.dragging ? 1.15 : 1.0
+            Behavior on scale { NumberAnimation { duration: 120 } }
         }
 
         MouseArea {
             id: hoverArea
             anchors.fill: parent
-            anchors.topMargin: -6
-            anchors.bottomMargin: -6
+            anchors.topMargin: -8
+            anchors.bottomMargin: -8
             hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
             onPressed: progressTrack.dragging = true
             onReleased: progressTrack.dragging = false
             onClicked: player.seekRatio(Math.max(0, Math.min(1, mouseX / progressTrack.width)))
@@ -129,10 +159,12 @@ Rectangle {
             z: 999
             anchors.bottom: progressTrack.top
             anchors.bottomMargin: 8
-            width: seekTipText.width + 8
+            width: seekTipText.width + 12
             height: seekTipText.height + 6
-            radius: 4
-            color: "#cc333333"
+            radius: 6
+            color: "#dd1b1f27"
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.14)
             visible: hoverArea.containsMouse && player.duration > 0
             Text {
                 id: seekTipText
@@ -160,7 +192,7 @@ Rectangle {
                 id: barCover
                 Layout.preferredWidth: 46
                 Layout.preferredHeight: 46
-                radius: 8
+                radius: 10
                 color: theme.cardColor
                 clip: true
 
@@ -179,10 +211,18 @@ Rectangle {
                     iconSize: 20
                     iconColor: theme.subTextColor
                 }
+                // 细微描边，让封面边缘更利落
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 10
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Qt.rgba(0, 0, 0, 0.22)
+                }
                 // hover 提示：点击展开全屏播放页
                 Rectangle {
                     anchors.fill: parent
-                    radius: 8
+                    radius: 10
                     color: "#66000000"
                     visible: coverHover.containsMouse && player.currentSong.name
                     Icon {
@@ -209,7 +249,8 @@ Rectangle {
                     Layout.maximumWidth: 220
                     text: player.currentSong.name || "未在播放"
                     color: theme.textColor
-                    font.pixelSize: 13
+                    font.pixelSize: 14
+                    font.bold: player.currentSong.name.length > 0
                     elide: Text.ElideRight
                 }
                 Text {
@@ -219,20 +260,29 @@ Rectangle {
                     font.pixelSize: 11
                     elide: Text.ElideRight
                 }
-                Rectangle {
-                    id: qualityTag
-                    width: qText.width + 12
-                    height: 15
-                    radius: 3
-                    color: qHover.containsMouse ? theme.accentColor : theme.hoverColor
-                    visible: player.currentSong.name
-                    Text {
-                        id: qText
-                        anchors.centerIn: parent
-                        text: player.currentQualityLabel
-                        color: qHover.containsMouse ? "white" : theme.subTextColor
-                        font.pixelSize: 9
-                    }
+                RowLayout {
+                    spacing: 6
+                    Rectangle {
+                        id: qualityTag
+                        Layout.preferredWidth: qText.width + 14
+                        Layout.preferredHeight: 17
+                        radius: 5
+                        color: qHover.containsMouse
+                               ? theme.accentColor
+                               : Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b, 0.14)
+                        border.width: 1
+                        border.color: qHover.containsMouse
+                                      ? theme.accentColor
+                                      : Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b, 0.35)
+                        visible: player.currentSong.name
+                        Text {
+                            id: qText
+                            anchors.centerIn: parent
+                            text: player.currentQualityLabel
+                            color: qHover.containsMouse ? "white" : theme.accentColor
+                            font.pixelSize: 9
+                            font.bold: true
+                        }
                     MouseArea {
                         id: qHover
                         anchors.fill: parent
@@ -331,21 +381,22 @@ Rectangle {
                             }
                         }
                     }
-                }
-                // 当前音质文件大小（用户反馈：直接写大小，别显示"实测 320k"那种码率字样）。
-                // ⚠ 切歌时上一首的探测结果已按 songKey 隔离清空 → 新曲未就绪显「加载中」，
-                //   绝不串成上一首的大小；本地歌不探测（无此信息）→ 隐藏。
-                Text {
-                    property bool isLocal: player.currentSong.platform === "local"
-                    property string sizeText: {
-                        bar.curSongKey   // 触发换曲重算
-                        var q = player.quality
-                        return bar.qualitySize(q).replace(" ", "")
                     }
-                    visible: player.currentSong.name.length > 0 && !isLocal
-                    text: sizeText.length > 0 ? sizeText : "加载中"
-                    color: theme.subTextColor
-                    font.pixelSize: 9
+                    // 当前音质文件大小（用户反馈：直接写大小，别显示"实测 320k"那种码率字样）。
+                    // ⚠ 切歌时上一首的探测结果已按 songKey 隔离清空 → 新曲未就绪显「加载中」，
+                    //   绝不串成上一首的大小；本地歌不探测（无此信息）→ 隐藏。
+                    Text {
+                        property bool isLocal: player.currentSong.platform === "local"
+                        property string sizeText: {
+                            bar.curSongKey   // 触发换曲重算
+                            var q = player.quality
+                            return bar.qualitySize(q).replace(" ", "")
+                        }
+                        visible: player.currentSong.name.length > 0 && !isLocal
+                        text: sizeText.length > 0 ? sizeText : "加载中"
+                        color: theme.subTextColor
+                        font.pixelSize: 10
+                    }
                 }
             }
         }
@@ -377,7 +428,7 @@ Rectangle {
                          ? (player.duration > 0 ? player.formatTime(player.position) : "--:--")
                          : "")
                 color: theme.subTextColor
-                font.pixelSize: 10
+                font.pixelSize: 11
                 visible: bar.width > 620
             }
 
@@ -412,8 +463,8 @@ Rectangle {
                 objectName: "fxEntryObj"
                 Layout.alignment: Qt.AlignVCenter
                 implicitWidth: fxEntryRow.implicitWidth + 18
-                implicitHeight: 26
-                radius: 13
+                implicitHeight: 28
+                radius: 14
                 color: fxEntryMa.containsMouse
                         ? theme.hoverColor
                         : (player.effectsOn
@@ -422,6 +473,7 @@ Rectangle {
                            : "transparent")
                 border.width: player.effectsOn ? 1 : 0
                 border.color: theme.accentColor
+                Behavior on color { ColorAnimation { duration: 120 } }
 
                 Row {
                     id: fxEntryRow
@@ -507,21 +559,47 @@ Rectangle {
             onClicked: player.previous()
         }
 
-        // 播放 / 暂停（深色圆底 + 白色图标，参照原版）
+        // 播放 / 暂停：accent 渐变圆钮 + 柔光外圈，整条播放条的视觉重心
         Rectangle {
-            width: 40; height: 40; radius: 20
-            color: playHover.containsMouse ? theme.activeColor : theme.cardColor
-            border.color: theme.borderColor
-            border.width: 1
+            width: 42; height: 42; radius: 21
+            color: "transparent"
+
+            // 外圈柔光
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: -4
+                radius: 25
+                z: -1
+                color: Qt.rgba(theme.accentColor.r, theme.accentColor.g, theme.accentColor.b,
+                               playHover.containsMouse ? 0.30 : 0.16)
+                Behavior on color { ColorAnimation { duration: 150 } }
+            }
+            // 渐变底
+            Rectangle {
+                anchors.fill: parent
+                radius: 21
+                gradient: Gradient {
+                    orientation: Gradient.Vertical
+                    GradientStop {
+                        position: 0.0
+                        color: Qt.lighter(theme.accentColor, playHover.containsMouse ? 1.28 : 1.12)
+                    }
+                    GradientStop {
+                        position: 1.0
+                        color: playHover.containsMouse ? theme.accentColor
+                                                        : Qt.darker(theme.accentColor, 1.08)
+                    }
+                }
+            }
 
             Icon {
                 anchors.centerIn: parent
                 name: player.isPlaying ? "pause" : "play"
-                iconSize: 18
-                iconColor: theme.textColor
+                iconSize: 19
+                iconColor: "#ffffff"
                 visible: !player.isLoading
             }
-            // 加载转圈（自定义弧线，深色底上清晰可见）
+            // 加载转圈（自定义弧线）
             Item {
                 anchors.centerIn: parent
                 width: 20; height: 20
@@ -534,7 +612,7 @@ Rectangle {
                     onPaint: {
                         var ctx = getContext("2d")
                         ctx.reset()
-                        ctx.strokeStyle = theme.accentColor
+                        ctx.strokeStyle = "#ffffff"
                         ctx.lineWidth = 2.5
                         ctx.lineCap = "round"
                         ctx.beginPath()
@@ -547,6 +625,7 @@ Rectangle {
                 id: playHover
                 anchors.fill: parent
                 hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
                 onClicked: player.togglePlay()
             }
         }

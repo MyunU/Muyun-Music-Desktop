@@ -9,7 +9,7 @@ Item {
 
     Layout.fillWidth: true
     Layout.preferredHeight: 30
-    Layout.topMargin: 8
+    Layout.topMargin: 10
 
     Text {
         anchors.left: parent.left
@@ -18,23 +18,37 @@ Item {
         text: sec.text
         color: theme.subTextColor
         font.pixelSize: 11
+        font.bold: true
+        font.letterSpacing: 1
+        opacity: 0.85
     }
 
-    Icon {
-        id: plusIcon
+    Rectangle {
+        id: plusBg
         anchors.right: parent.right
-        anchors.rightMargin: 12
+        anchors.rightMargin: 6
         anchors.verticalCenter: parent.verticalCenter
-        name: "plus"
-        iconSize: 14
-        iconColor: hoverArea.containsMouse ? theme.accentColor : theme.subTextColor
-    }
+        width: 22
+        height: 22
+        radius: 11
+        color: plusHover.containsMouse ? theme.hoverColor : "transparent"
+        Behavior on color { ColorAnimation { duration: 110 } }
 
-    MouseArea {
-        id: hoverArea
-        anchors.fill: plusIcon
-        anchors.margins: -6
-        hoverEnabled: true
-        onClicked: sec.addClicked()
+        Icon {
+            anchors.centerIn: parent
+            name: "plus"
+            iconSize: 13
+            iconColor: plusHover.containsMouse ? theme.accentColor : theme.subTextColor
+            Behavior on iconColor { ColorAnimation { duration: 110 } }
+        }
+
+        MouseArea {
+            id: plusHover
+            anchors.fill: parent
+            anchors.margins: -4
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: sec.addClicked()
+        }
     }
 }

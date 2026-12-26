@@ -11,7 +11,7 @@
  *  离线解析后经 beatmap/analyser 通道注入。当前封面粒子、舞台歌词、
  *  电影镜头时间动画均为时间驱动，不受影响。
  * ============================================================ */
-import { createMineradioEngine } from '/mineradio/engine.js?v=20261024.8'
+import { createMineradioEngine } from '/mineradio/engine.js?v=20261222.1'
 import { initSpectrum, startAnalyze, resetSpectrum, spectrumState } from '/spectrum.js'
 
 // ---------- 原生通道 ----------

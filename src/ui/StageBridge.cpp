@@ -76,9 +76,15 @@ StageBridge::StageBridge(PlayerController *player, SettingsController *settings,
     m_boundsTimer->setSingleShot(true);
     connect(m_boundsTimer, &QTimer::timeout, this, &StageBridge::onBoundsTick);
 
-    m_audioRetryTimer = new QTimer(this);
-    m_audioRetryTimer->setInterval(2000);
-    connect(m_audioRetryTimer, &QTimer::timeout, this, &StageBridge::tryAttachTrackAudio);
+    // 关闭播放页后保留预热舞台（隐藏）的宽限期：到期仍未再打开就杀进程释放内存
+    m_warmIdleTimer = new QTimer(this);
+    m_warmIdleTimer->setSingleShot(true);
+    m_warmIdleTimer->setInterval(180000);
+    connect(m_warmIdleTimer, &QTimer::timeout, this, [this]() {
+        if (m_wanted) return;
+        m_warm = false;
+        applyStage();
+    });
 
     if (m_player) {
         connect(m_player, &PlayerController::currentSongChanged, this, [this]() {
@@ -95,6 +101,26 @@ StageBridge::StageBridge(PlayerController *player, SettingsController *settings,
         });
         connect(m_player, &PlayerController::durationChanged, this, [this]() {
             if (m_engineReady) onClockTick();
+        });
+        // 音频文件真正开始装载（切歌/缓存命中/下载完成）→ 立即挂 track.bin，不再轮询等 2s
+        connect(m_player, &PlayerController::audioPathChanged, this, [this]() {
+            if (m_engineReady) tryAttachTrackAudio();
+        });
+    }
+    if (m_settings) {
+        connect(m_settings, &SettingsController::playerStyleChanged, this, [this]() {
+            const bool warm = m_settings->playerStyle() == QLatin1String("mineradio")
+                              && m_settings->stagePrewarm()
+                              && !qEnvironmentVariableIsSet("MUYUN_STAGE_NO_PREWARM");
+            if (warm == m_warm) return;
+            m_warm = warm;
+            applyStage();
+        });
+        connect(m_settings, &SettingsController::stagePrewarmChanged, this, [this]() {
+            if (m_settings->stagePrewarm()) { maybePrewarm(); return; }
+            if (!m_warm) return;
+            m_warm = false;
+            applyStage();
         });
     }
 }
@@ -124,6 +150,26 @@ void StageBridge::attachWindow(QQuickWindow *window)
             [this]() { m_boundsDirty = true; m_boundsTimer->start(); pushVisibility(); });
     // 移动（QWindow 无 positionChanged 信号）：用事件过滤器捕捉 Move
     window->installEventFilter(this);
+
+    // 预热：mineradio 样式下主窗就绪后后台拉起舞台壳（隐藏加载），把 WebView2 启动、
+    // 引擎初始化、首次着色器编译（冷启动可达数秒）提前做掉；用户点开播放页时
+    // stage.open() 只需把已就绪的舞台显出来，启动体感接近瞬时。
+    if (m_settings && m_settings->playerStyle() == QLatin1String("mineradio")
+        && m_settings->stagePrewarm()) {
+        QTimer::singleShot(1200, this, [this]() { maybePrewarm(); });
+    }
+}
+
+void StageBridge::maybePrewarm()
+{
+    if (qEnvironmentVariableIsSet("MUYUN_STAGE_NO_PREWARM")) return;   // 调试/对照开关
+    if (m_unavailable || m_warm) return;
+    if (!m_settings || m_settings->playerStyle() != QLatin1String("mineradio")) return;
+    if (!m_settings->stagePrewarm()) return;
+    if (m_window && (m_window->visibility() == QWindow::Minimized
+                     || m_window->visibility() == QWindow::Hidden)) return;
+    m_warm = true;
+    applyStage();
 }
 
 bool StageBridge::eventFilter(QObject *watched, QEvent *event)
@@ -147,6 +193,7 @@ void StageBridge::open()
 {
     if (m_unavailable) return;
     m_wanted = true;
+    if (m_warmIdleTimer) m_warmIdleTimer->stop();
     applyStage();
 }
 
@@ -154,6 +201,9 @@ void StageBridge::close()
 {
     m_wanted = false;
     applyStage();
+    // 关闭后若舞台仍以预热态保留（隐藏），起一个宽限期：期间重开秒开，到期杀进程省内存
+    if (m_warm && m_proc && m_proc->state() != QProcess::NotRunning && m_warmIdleTimer)
+        m_warmIdleTimer->start();
 }
 
 // 依据页面意图 + 主窗可见性，决定拉起或杀掉 stage
@@ -164,20 +214,28 @@ void StageBridge::applyStage()
         const auto vis = m_window->visibility();
         minimized = (vis == QWindow::Minimized || vis == QWindow::Hidden);
     }
-    const bool shouldRun = m_wanted && !minimized;
+    const bool shouldRun = (m_wanted || m_warm) && !minimized;
     const bool running = m_proc && m_proc->state() != QProcess::NotRunning;
     if (qEnvironmentVariableIsSet("MUYUN_STAGE_DEBUG"))
-        fprintf(stderr, "[stage-bridge] applyStage wanted=%d run=%d stopping=%d reopen=%d gen=%d\n",
-                (int)m_wanted, (int)running, (int)m_stopping, (int)m_reopenPending, m_generation);
+        fprintf(stderr, "[stage-bridge] applyStage wanted=%d warm=%d run=%d stopping=%d reopen=%d gen=%d\n",
+                (int)m_wanted, (int)m_warm, (int)running, (int)m_stopping, (int)m_reopenPending, m_generation);
 
     if (shouldRun) {
         if (running) {
-            // 已在跑：确保可见 + 同步几何
+            // 已在跑：按意图切可见性（m_wanted=显示；仅预热=保持隐藏）；显示时同步几何
             if (!m_stopping) {
-                sendJson(QJsonObject{{QStringLiteral("c"), QStringLiteral("vis")},
-                                     {QStringLiteral("on"), 1}});
-                m_boundsDirty = true;
-                m_boundsTimer->start();
+                if (m_wanted) {
+                    // 引擎就绪前保持隐藏（壳以 --hidden 启动），等 engineReady 再显示
+                    if (m_engineReady) {
+                        sendJson(QJsonObject{{QStringLiteral("c"), QStringLiteral("vis")},
+                                             {QStringLiteral("on"), 1}});
+                        m_boundsDirty = true;
+                        m_boundsTimer->start();
+                    }
+                } else {
+                    sendJson(QJsonObject{{QStringLiteral("c"), QStringLiteral("vis")},
+                                         {QStringLiteral("on"), 0}});
+                }
             } else {
                 // 正在关闭中却又要开（快速关→开竞态）：记待重开，
                 // 否则 open 意图被吞、进程退干净后不再拉起 → 舞台永久卡死
@@ -198,11 +256,11 @@ void StageBridge::applyStage()
 void StageBridge::killStage()
 {
     ++m_generation;
+    if (m_warmIdleTimer) m_warmIdleTimer->stop();
     if (!m_proc) return;
     if (m_proc->state() == QProcess::NotRunning) {
         if (m_clockTimer) m_clockTimer->stop();
         if (m_boundsTimer) m_boundsTimer->stop();
-        if (m_audioRetryTimer) m_audioRetryTimer->stop();
         m_engineReady = false;
         m_stopping = false;
         return;
@@ -210,7 +268,6 @@ void StageBridge::killStage()
     m_stopping = true;
     if (m_clockTimer) m_clockTimer->stop();
     if (m_boundsTimer) m_boundsTimer->stop();
-    if (m_audioRetryTimer) m_audioRetryTimer->stop();
     m_engineReady = false;
     sendJson(QJsonObject{{QStringLiteral("c"), QStringLiteral("quit")}});
     m_proc->terminate();
@@ -280,7 +337,10 @@ bool StageBridge::launch()
          << QStringLiteral("--ev-pipe=%1").arg(evName)
          << QStringLiteral("--web-dir=%1").arg(QDir::toNativeSeparators(webDir))
          << QStringLiteral("--data-dir=%1").arg(QDir::toNativeSeparators(dataDir))
-         << QStringLiteral("--parent=%1").arg(QCoreApplication::applicationPid());
+         << QStringLiteral("--parent=%1").arg(QCoreApplication::applicationPid())
+         // 先隐藏加载：页面渲染出首帧（engineReady）后再由 applyStage 发 vis on 显示，
+         // 避免启动期间先弹一个黑窗盖住 QML 播放页
+         << QStringLiteral("--hidden=1");
     if (qEnvironmentVariableIsSet("MUYUN_STAGE_DEBUG"))
         args << QStringLiteral("--log=%1").arg(
             QDir::toNativeSeparators(dataDir + QStringLiteral("/stage_shell.log")));
@@ -639,9 +699,17 @@ void StageBridge::setUnavailable(bool u)
 void StageBridge::pushTrackNow()
 {
     const Song s = m_player->currentSong();
+    const QString songId = s.identityKey();
+    // 换歌（或音频路径变了）才清掉已挂载标记；同一首音频已挂好时保留 url，
+    // 避免重复 push（重开舞台/重连管道）时反复拷贝整首文件、也免得引擎重跑节拍分析
+    const QString curAudio = m_player->currentAudioLocalPath();
+    if (songId != m_attachedAudioSongId || curAudio != m_attachedAudioPath) {
+        m_attachedAudioPath.clear();
+        m_attachedAudioSongId.clear();
+    }
     m_lastTrack = QJsonObject{
         {QStringLiteral("c"), QStringLiteral("track")},
-        {QStringLiteral("id"), s.identityKey()},
+        {QStringLiteral("id"), songId},
         {QStringLiteral("name"), s.name},
         {QStringLiteral("artist"), s.artist},
         {QStringLiteral("album"), s.album},
@@ -649,9 +717,15 @@ void StageBridge::pushTrackNow()
         {QStringLiteral("cover"), QString()},
         {QStringLiteral("url"), QString()},
     };
-    m_attachedAudioPath.clear();
+    if (!m_attachedAudioPath.isEmpty())
+        m_lastTrack[QStringLiteral("url")] = QStringLiteral("/track.bin");
     sendJson(m_lastTrack);
-    if (m_engineReady) m_audioRetryTimer->start();   // 等音频落盘后挂 track.bin
+    // 引擎刚就绪 / 重连时若已有歌在播：立刻尝试挂载（音频已落盘则零等待）。
+    // 切歌时音频还在下载（isLoading）就交给 audioPathChanged 触发，避免把旧曲音频挂给新曲。
+    if (m_engineReady && m_attachedAudioPath.isEmpty())
+        QTimer::singleShot(0, this, [this]() {
+            if (m_player && !m_player->isLoading()) tryAttachTrackAudio();
+        });
 
     // 封面：下载到 web/covers 下（同源 → canvas 不被 taint，粒子管线可用）
     // 本地歌曲封面是 file:// 路径（扫描器导出的内嵌封面），同样复制进 web/covers 供舞台同源加载
@@ -769,26 +843,37 @@ void StageBridge::tryAttachTrackAudio()
 {
     if (!m_engineReady || m_lastTrack.isEmpty()) return;
     const QString src = m_player->currentAudioLocalPath();
-    if (src.isEmpty() || src == m_attachedAudioPath) return;
+    if (src.isEmpty()) return;
+    const QString songId = m_lastTrack.value(QStringLiteral("id")).toString();
+    if (src == m_attachedAudioPath && songId == m_attachedAudioSongId) {
+        // 同一首已挂好：若当前 track 消息还没带 url（重开舞台时 m_lastTrack 被重建），补发一次
+        if (m_lastTrack.value(QStringLiteral("url")).toString().isEmpty()) {
+            QJsonObject t = m_lastTrack;
+            t[QStringLiteral("url")] = QStringLiteral("/track.bin");
+            m_lastTrack = t;
+            sendJson(t);
+        }
+        return;
+    }
     const QFileInfo fi(src);
-    // 音频尚未下载完成（在线歌先落盘临时文件才播放）→ 下一轮再试
+    // 音频尚未下载完成（在线歌先落盘临时文件才播放）→ 等下一次触发
     if (!fi.exists() || fi.size() < 2048) return;
     m_attachedAudioPath = src;   // 记录，避免重复拷贝同一文件
+    m_attachedAudioSongId = songId;
 
     const QString dst = QCoreApplication::applicationDirPath()
                         + QStringLiteral("/stage/web/track.bin");
     const QString tmp = dst + QStringLiteral(".tmp");
     QFile::remove(tmp);
-    if (!QFile::copy(src, tmp)) { m_attachedAudioPath.clear(); return; }
+    if (!QFile::copy(src, tmp)) { m_attachedAudioPath.clear(); m_attachedAudioSongId.clear(); return; }
     QFile::remove(dst);
-    if (!QFile::rename(tmp, dst)) { m_attachedAudioPath.clear(); return; }
+    if (!QFile::rename(tmp, dst)) { m_attachedAudioPath.clear(); m_attachedAudioSongId.clear(); return; }
 
     QJsonObject t = m_lastTrack;
     t[QStringLiteral("url")] = QStringLiteral("/track.bin");
     m_lastTrack = t;
     sendJson(t);
     pushLyricsNow();   // 引擎 setTrack 会清空歌词，补推一次
-    if (m_audioRetryTimer) m_audioRetryTimer->stop();   // 已挂载，停止轮询
     if (qEnvironmentVariableIsSet("MUYUN_STAGE_DEBUG"))
         fprintf(stderr, "[stage-bridge] track.bin attached from %lld bytes\n",
                 (long long)fi.size());

@@ -738,6 +738,26 @@ static int runLxSourceSelfTest(const QString &url)
         }
     }
 
+    // ---- 文本特征预检（looksLikeLxScript）回归 ----
+    // issue：hebijunge/musicfree-plugins 的 lx.plugin.js 被混淆成 globalThis["lx"]，
+    // 旧实现只认裸文本 globalThis.lx / EVENT_NAMES，直接判"不是有效音源脚本"。
+    {
+        const bool bracket = Muyun::LxScriptEngine::looksLikeLxScript(
+            QStringLiteral("var _n1=globalThis[\"lx\"],_n2=1;"));
+        const bool bracketSingle = Muyun::LxScriptEngine::looksLikeLxScript(
+            QStringLiteral("var l = globalThis [ 'lx' ]"));
+        const bool optionalChain = Muyun::LxScriptEngine::looksLikeLxScript(
+            QStringLiteral("const { send } = globalThis?.lx || {}"));
+        const bool dottedLx = Muyun::LxScriptEngine::looksLikeLxScript(
+            QStringLiteral("lx.send(lx.EVENT_NAMES.inited, {sources:{}})"));
+        const bool negative = !Muyun::LxScriptEngine::looksLikeLxScript(
+            QStringLiteral("console.log('hello world')"));
+        const bool ok = bracket && bracketSingle && optionalChain && dottedLx && negative;
+        printf("[%s] 文本特征预检：globalThis[\"lx\"] / globalThis?.lx / lx.send 都认，普通 JS 不误判\n",
+               ok ? "PASS" : "FAIL");
+        if (!ok) ++fail;
+    }
+
     // ---- ② 可选在线腿 ----
     if (url.isEmpty()) {
         printf("[SKIP] 未给 URL，跳过在线导入腿（--test-lxsource <url> 可验真实脚本）\n");
@@ -762,13 +782,16 @@ static int runLxSourceSelfTest(const QString &url)
     printf("[%s] 下载 %s（%s）\n", dlOk ? "PASS" : "FAIL", qPrintable(dlOk ? "ok" : dlErr), qPrintable(url));
     if (!dlOk) { QFile::remove(savePath); return 1; }
 
-    // 2) 校验（与 importLxSourceFile 同规则：只认新版 globalThis.lx 协议）
+    // 2) 文本特征预检（与 importLxSourceFile 同规则）：命中只是快速通过；未命中不直接
+    //    判死——强混淆脚本可能把特征全藏起来，交给下面的 QuickJS 真加载做最终判定。
     QFile f(savePath);
     QString content;
     if (f.open(QIODevice::ReadOnly)) { content = QString::fromUtf8(f.readAll()); f.close(); }
     const bool valid = Muyun::LxScriptEngine::looksLikeLxScript(content);
-    printf("[%s] 音源特征校验（新版 globalThis.lx / EVENT_NAMES）\n", valid ? "PASS" : "FAIL");
-    if (!valid) { QFile::remove(savePath); return 2; }
+    if (valid)
+        printf("[PASS] 音源特征校验（新版 globalThis.lx / EVENT_NAMES）\n");
+    else
+        printf("[WARN] 音源特征文本预检未命中（可能是强混淆脚本），继续 QuickJS 真加载判定\n");
 
     // 3) QuickJS 真实加载（脚本须能 send('inited') 完成初始化）
     QString err;
@@ -2407,6 +2430,10 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("deskLyrics"), deskLyrics);
 
     // 舞台引擎桥（方案C：独立 MuyunStage.exe + WebView2）
+    // 自检（--test-*）时关闭后台预热：避免额外舞台进程干扰自检时序/内存统计
+    for (const QString &a : args) {
+        if (a.startsWith(QStringLiteral("--test-"))) { qputenv("MUYUN_STAGE_NO_PREWARM", "1"); break; }
+    }
     auto *stage = new StageBridge(player, settings, qApp);
     engine.rootContext()->setContextProperty(QStringLiteral("stage"), stage);
 
