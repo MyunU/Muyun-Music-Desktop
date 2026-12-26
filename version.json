@@ -1,8 +1,8 @@
 {
   "_comment": "更新提示用的版本清单。发布版：改 version/notes 与下面两个 url，并把同版本号的安装包传到 Releases。版本号规则：修 bug 末位 +1、加功能中间 +1、项目大改动首位 +1。",
-  "version": "2.1.0",
-  "pubDate": "2026-12-26",
-  "notes": "2.1.0 更新\n· 新增：全屏播放页启动预加载（设置 → 播放界面可开关），点开播放页几乎秒开\n· 新增：节拍分析结果本地缓存，再次播放同一首歌节拍效果即时生效\n· 优化：界面视觉全面美化（侧栏 / 顶栏 / 首页 / 列表 / 播放条 / 设置 / 全屏播放页等）\n· 优化：播放页首次节拍分析提速近一半，切歌后舞台音频即时挂载，首帧前不再闪现黑窗\n· 修复：「上一首」播放超过 3 秒时只回到开头、不切歌的问题\n· 修复：混淆/压缩的 LX 音源脚本（如「六源合一」）导入失败的问题",
-  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v2.1.0",
-  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v2.1.0/MuyunMusic-2.1.0.exe"
+  "version": "2.1.1",
+  "pubDate": "2026-12-27",
+  "notes": "2.1.1 更新\n· 修复：播放音乐时从系统托盘退出会卡住「未响应」的问题，现在退出即时完成",
+  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v2.1.1",
+  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v2.1.1/MuyunMusic-2.1.1.exe"
 }
