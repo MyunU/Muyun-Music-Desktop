@@ -299,7 +299,7 @@ SearchResult WySource::searchSongs(const QString &keyword, int page, int limit)
     data[QStringLiteral("total")] = page == 1 ? QStringLiteral("true") : QStringLiteral("false");
     data[QStringLiteral("limit")] = QString::number(limit);
 
-    const HttpResponse resp = eapiRequest(QStringLiteral("/api/search/song/list/page"), data);
+    const HttpResponse resp = eapiRequest(QStringLiteral("/api/search/song/page"), data);
     if (!resp.ok || resp.body.isEmpty()) {
         printf("WY search: request failed. status=%d err=%s bodylen=%d\n",
                resp.status, qPrintable(resp.error), resp.body.size());
@@ -328,9 +328,12 @@ SearchResult WySource::searchSongs(const QString &keyword, int page, int limit)
         dataObj.value(QStringLiteral("resources")).toList();
 
     for (const auto &item : resources) {
-        const QVariantMap simple =
-            item.toMap().value(QStringLiteral("baseInfo")).toMap()
-                .value(QStringLiteral("simpleSongData")).toMap();
+        const QVariantMap base = item.toMap().value(QStringLiteral("baseInfo")).toMap();
+        // 新接口 /api/search/song/page 的 baseInfo 直接就是歌曲对象；
+        // 旧接口 /api/search/song/list/page 多套了一层 simpleSongData（保留兜底）。
+        const QVariantMap simple = base.contains(QStringLiteral("simpleSongData"))
+                                       ? base.value(QStringLiteral("simpleSongData")).toMap()
+                                       : base;
         if (simple.isEmpty()) continue;
 
         Song s;
@@ -408,7 +411,7 @@ QStringList WySource::searchSuggest(const QString &keyword)
     data[QStringLiteral("scene")] = QStringLiteral("normal");
     data[QStringLiteral("total")] = QStringLiteral("true");   // 与 searchMusic 完全一致：
     data[QStringLiteral("limit")] = QStringLiteral("30");     // total=false 时 typing 通道结果集会变（无原唱）
-    const HttpResponse resp = eapiRequest(QStringLiteral("/api/search/song/list/page"), data);
+    const HttpResponse resp = eapiRequest(QStringLiteral("/api/search/song/page"), data);
     if (!resp.ok) return out;
     QJsonParseError err;
     const QJsonDocument doc = QJsonDocument::fromJson(resp.body, &err);
@@ -424,8 +427,10 @@ QStringList WySource::searchSuggest(const QString &keyword)
     QList<Cand> cands;
     QSet<QString> seen;
     for (const auto &item : resources) {
-        const QVariantMap simple = item.toMap().value(QStringLiteral("baseInfo")).toMap()
-                                       .value(QStringLiteral("simpleSongData")).toMap();
+        const QVariantMap base = item.toMap().value(QStringLiteral("baseInfo")).toMap();
+        const QVariantMap simple = base.contains(QStringLiteral("simpleSongData"))
+                                       ? base.value(QStringLiteral("simpleSongData")).toMap()
+                                       : base;
         if (simple.isEmpty()) continue;
         const QString name = simple.value(QStringLiteral("name")).toString();
         if (name.isEmpty()) continue;

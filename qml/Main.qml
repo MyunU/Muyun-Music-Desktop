@@ -53,11 +53,9 @@ Window {
 
     // ==================================================================
     // 浮岛外侧那 8px 缝隙**什么都不画**：它就是窗口底那层玻璃（和标题栏背后的渐变同色）。
-    // 这里曾放了一圈 10px 深色环带（glassRimBand）去压失焦白线；但 `45` 已去掉
-    // WS_THICKFRAME，DWM 失焦描边根本不再存在，失焦白线已不是问题。反过来这条
-    // 环带在失焦时会以 α0.85 深色压住缝隙，现场截图就是一圈 (32,36,44) 的"黑框"
-    // （窗口态失焦复现、点回主程序恢复；全屏/最大化 edgeFlush 本来就不画）。
-    // 所以环带整个删除，缝隙纯透玻璃。
+    // 亚克力现在走旧式 SetWindowCompositionAttribute(ACRYLICBLURBEHIND) + 纯 WS_POPUP，
+    // 不再补 WS_THICKFRAME → DWM 不再画 1px 描边，也不再需要常驻环带去盖缝隙（旧
+    // glassRimBand 环带已删：它在深色模式下是一条 (36,40,48) 的灰黑边）。
     // ==================================================================
 
     property string currentPage: "home"
@@ -124,6 +122,12 @@ Window {
                 root.height = Screen.desktopAvailableHeight
                 if (typeof frameless !== "undefined") frameless.setMaximizedStyle(true)
             }
+        }
+        // 最小化/隐藏到托盘时关掉全屏播放页：恢复主窗口时不应自动打开（用户报「恢复后自动打开播放界面」）。
+        // 播放页的 visible 不随窗口隐藏而重置，不关掉的话从任务栏/托盘恢复后它还在。
+        if (root.visibility === Window.Minimized || root.visibility === Window.Hidden) {
+            if (typeof lyricsPage !== "undefined" && lyricsPage.visible)
+                lyricsPage.visible = false
         }
     }
 
@@ -1462,6 +1466,9 @@ Window {
     Connections {
         target: tray
         function onShowRequested() {
+            // 托盘恢复恒为「回到主程序」：关掉全屏播放页，避免恢复后自动停在播放界面
+            if (typeof lyricsPage !== "undefined" && lyricsPage.visible)
+                lyricsPage.visible = false
             root.show()
             root.raise()
             root.requestActivate()

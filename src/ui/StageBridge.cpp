@@ -411,8 +411,11 @@ bool StageBridge::launch()
             if (m_engineRetries < 1) {
                 ++m_engineRetries;
                 qWarning() << "[stage] 引擎就绪超时(20s)，重试一次";
-                close();
-                open();
+                // 重试只重启进程、不改用户意图：原先的 close(); open(); 会把仅预热的
+                // 舞台升成 m_wanted=1，引擎就绪后自动弹出来（用户报「启动/恢复主窗口自动
+                // 打开播放界面」）；m_wanted 残留后每次任务栏/托盘恢复还会再演一遍。
+                // 这里直接杀进程，等 onProcFinished 按当前意图（m_wanted/m_warm）重开。
+                killStage();
             } else {
                 qWarning() << "[stage] engine init timeout（重试后仍失败）→ 放弃，回退 lite 舞台";
                 m_engineRetries = 0;      // 归零：下次用户主动打开仍有完整重试预算

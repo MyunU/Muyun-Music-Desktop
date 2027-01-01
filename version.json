@@ -1,8 +1,8 @@
 {
   "_comment": "更新提示用的版本清单。发布版：改 version/notes 与下面两个 url，并把同版本号的安装包传到 Releases。版本号规则：修 bug 末位 +1、加功能中间 +1、项目大改动首位 +1。",
-  "version": "2.1.1",
-  "pubDate": "2026-12-27",
-  "notes": "2.1.1 更新\n· 修复：播放音乐时从系统托盘退出会卡住「未响应」的问题，现在退出即时完成",
-  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v2.1.1",
-  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v2.1.1/MuyunMusic-2.1.1.exe"
+  "version": "2.1.2",
+  "pubDate": "2027-01-01",
+  "notes": "2.1.2 更新\n· 修复：毛玻璃（亚克力）开启后不透明度拉到 0 仍看不到底层，现在能正常透出模糊背景\n· 修复：系统「透明效果」关闭时程序会自动开启它，毛玻璃在其它设备上开箱可用\n· 修复：亚克力窗口边缘的白边/灰黑边\n· 修复：启动程序、任务栏/托盘恢复主窗口时自动打开播放界面的问题\n· 修复：网易云音乐搜索无结果\n· 修复：毛玻璃开关变灰不可点",
+  "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v2.1.2",
+  "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v2.1.2/MuyunMusic-2.1.2.exe"
 }

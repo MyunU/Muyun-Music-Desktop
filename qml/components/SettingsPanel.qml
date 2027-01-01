@@ -778,11 +778,15 @@ Popup {
 
                 Text { text: "窗口外观"; color: theme.textColor; font.pixelSize: 16; font.bold: true }
                 Text {
-                    text: backdrop.available
-                          ? "毛玻璃 = 窗口半透明、背后由系统做模糊（Windows 11 亚克力材质）。"
-                            + "下面两组各自独立：主程序窗口管整个窗口，设置界面管这块设置面板本身。"
-                          : "当前系统不支持毛玻璃（需 Windows 11 22H2 及以上且开启透明效果），已使用纯色背景。"
-                    color: theme.subTextColor; font.pixelSize: 11; wrapMode: Text.Wrap
+                    text: !backdrop.available
+                          ? "当前系统不支持毛玻璃（需 Windows 11 22H2 及以上），已使用纯色背景。"
+                          : (backdrop.glassTransparencyOff
+                             ? "系统「透明效果」已关闭，毛玻璃无法显示模糊。请到 Windows 设置 → 个性化 → 颜色 → 打开「透明效果」。"
+                             : "毛玻璃 = 窗口半透明、背后由系统做模糊（Windows 11 亚克力材质）。"
+                               + "下面两组各自独立：主程序窗口管整个窗口，设置界面管这块设置面板本身。")
+                    color: backdrop.available && backdrop.glassTransparencyOff
+                           ? theme.accentColor : theme.subTextColor
+                    font.pixelSize: 11; wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
 

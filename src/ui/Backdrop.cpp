@@ -45,7 +45,6 @@ namespace Muyun {
 
 namespace {
 #ifdef Q_OS_WIN
-constexpr int kBackdropAcrylic = 3;   ///< DWMSBT_TRANSIENTWINDOW：亚克力（Mica=2 本机渲染成纯黑，弃用）
 constexpr int kCornerRound     = 2;   ///< DWMWCP_ROUND
 constexpr int kCornerDoNotRound = 1;  ///< DWMWCP_DONOTROUND
 constexpr int kNoRender        = 1;   ///< DWMNCRP_DISABLED=1：DWM **不**画非客户区（标题栏/按钮/描边）
@@ -141,11 +140,113 @@ bool osSupportsBackdrop()
     return ok;
 }
 
+/// 系统「透明效果」开关（设置 → 个性化 → 颜色 → 透明效果）。
+/// 关掉后 DWM Acrylic 会退化成纯色、不做模糊 —— 实测 2026-12-31：EnableTransparency=0
+/// 时 WS_POPUP|WS_THICKFRAME 请求 Acrylic 只得到均匀灰；=1 才有模糊。
+/// 开关在 HKCU\...\Themes\Personalize\EnableTransparency（REG_DWORD，缺省视为开）。
+/// ⚠ 2027-01-01：此检查**不**放进 available()。之前放进 available() 导致系统关了透明效果时
+///   整个毛玻璃设置区被禁用（opacity 0.45、开关不可点），用户看着"默认锁定开但没打开"。
+///   现在 available() 只判断系统能力（Win11 22H2+），开关始终可点；是否真模糊由 DWM 决定，
+///   系统关着透明效果时由 QML 显示提示（glassTransparencyOff）。
+bool systemTransparencyEnabled()
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &key) != ERROR_SUCCESS)
+        return true;   // 读不到就按默认（开）处理，别误伤
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    const LONG rc = RegQueryValueExW(key, L"EnableTransparency", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&value), &size);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD) return true;
+    return value != 0;
+}
+
 /// 只认主屏合成器可用（远程桌面/无 DWM 时 backdrop 无效，避免白忙）
 bool compositionEnabled()
 {
     BOOL on = FALSE;
     return SUCCEEDED(DwmIsCompositionEnabled(&on)) && on;
+}
+
+/// 把系统「透明效果」打开（写 HKCU，无需管理员权限），让 DWM 的亚克力恢复模糊。
+/// 其他用户的机器默认是关闭状态（EnableTransparency=0），只提示用户去改系统设置不可靠，
+/// 所以程序启用毛玻璃时自动打开；写失败（只读注册表/组策略）返回 false，界面仍显示提示。
+bool enableSystemTransparency()
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return false;
+    const DWORD value = 1;
+    const LONG rc = RegSetValueExW(key, L"EnableTransparency", 0, REG_DWORD,
+                                   reinterpret_cast<const BYTE *>(&value), sizeof(value));
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS) return false;
+    // 广播主题/个性化变化：DWM 重新读取 EnableTransparency 并给已有窗口重着色。
+    // WM_SETTINGCHANGE 的 lParam 用 "ImmersiveColorSet"（Win11 颜色/透明效果变化的消息名）。
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"),
+                        SMTO_ABORTIFHUNG, 1000, nullptr);
+    return true;
+}
+
+/// 旧式亚克力通道：SetWindowCompositionAttribute(WCA_ACCENT_POLICY=19) + ACCENT_ENABLE_ACRYLICBLURBEHIND=3。
+/// ⚠ 为什么不用 DWM 官方的 DWMWA_SYSTEMBACKDROP_TYPE(38)：实测（2027-01-01）
+///   纯 WS_POPUP 请求 backdrop 只给均匀暗色不模糊；补 WS_THICKFRAME 才模糊，但 DWM 会给带
+///   WS_THICKFRAME 的窗口画 1px 描边（白边回归），DWMWA_BORDER_COLOR 设了无效。
+///   旧通道 + 纯 WS_POPUP：EnableTransparency=1 时真模糊且**没有描边**（t24 实测）。
+///   系统透明效果关闭时它也退化（实测 tr=0 整块黑），和 DWM 通道一样被系统开关挡住。
+struct AccentPolicy {
+    DWORD AccentState;
+    DWORD AccentFlags;
+    DWORD GradientColor;
+    DWORD AnimationId;
+};
+struct WindowCompositionAttribData {
+    DWORD Attribute;
+    PVOID pData;
+    SIZE_T DataSize;
+};
+using SetWindowCompositionAttributeFn = BOOL(WINAPI *)(HWND, WindowCompositionAttribData *);
+
+/// 返回是否成功调到了 API（false = 旧系统没有这个导出，退回 DWM 通道）。
+bool setAccentAcrylic(HWND hwnd, DWORD gradientColor)
+{
+    static SetWindowCompositionAttributeFn fn = []() -> SetWindowCompositionAttributeFn {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        return u ? reinterpret_cast<SetWindowCompositionAttributeFn>(
+                       reinterpret_cast<void *>(GetProcAddress(u, "SetWindowCompositionAttribute")))
+                 : nullptr;
+    }();
+    if (!fn) return false;
+    AccentPolicy ap{};
+    ap.AccentState = 3;                 // ACCENT_ENABLE_ACRYLICBLURBEHIND
+    ap.AccentFlags = 0;
+    ap.GradientColor = gradientColor;   // ABGR（0 = 不染色，纯模糊）
+    ap.AnimationId = 0;
+    WindowCompositionAttribData data{ 19 /* WCA_ACCENT_POLICY */, &ap, sizeof(ap) };
+    return fn(hwnd, &data) != FALSE;
+}
+
+/// 关掉旧式 accent（切回不透明观感）。
+void clearAccent(HWND hwnd)
+{
+    static SetWindowCompositionAttributeFn fn = []() -> SetWindowCompositionAttributeFn {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        return u ? reinterpret_cast<SetWindowCompositionAttributeFn>(
+                       reinterpret_cast<void *>(GetProcAddress(u, "SetWindowCompositionAttribute")))
+                 : nullptr;
+    }();
+    if (!fn) return;
+    AccentPolicy ap{};
+    ap.AccentState = 0;   // ACCENT_DISABLED
+    WindowCompositionAttribData data{ 19, &ap, sizeof(ap) };
+    fn(hwnd, &data);
 }
 #endif
 } // namespace
@@ -328,6 +429,15 @@ bool Backdrop::available() const
 #endif
 }
 
+bool Backdrop::glassTransparencyOff() const
+{
+#ifdef Q_OS_WIN
+    return !systemTransparencyEnabled();
+#else
+    return false;
+#endif
+}
+
 void Backdrop::attach(QWindow *window)
 {
     if (m_window == window && m_applied == m_enabled) return;
@@ -418,10 +528,11 @@ void Backdrop::reassertBackdrop()
         // 恢复过渡期间绝不经过 NONE 中间态，否则 DWM 会在图标坐标把系统标题栏
         // 重新合成进窗口表面。其余时机保持完整的 NONE→Acrylic 重采样。
         if (!m_restoreBackdropHold && hasSafeDwmGeometry()) {
-            int type = 0;                               // DWMSBT_NONE
-            DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type));
-            type = kBackdropAcrylic;
-            DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type));
+            // 旧 accent 通道的重采样：先关再开（同值重设 DWM 不重排），窗口移动后
+            // 让 DWM 重新采样背后内容。最小化→恢复过渡期（m_restoreBackdropHold）不做
+            // 销毁重建，避免 DWM 在图标坐标重合成表面。
+            clearAccent(hwnd);
+            setAccentAcrylic(hwnd, 0);
         }
     }
     if (!skip.contains(QStringLiteral("extend"), Qt::CaseInsensitive)) {
@@ -458,7 +569,7 @@ void Backdrop::stripStandardFrame(bool light)
     // ⚠ 同时**强制补回 WS_POPUP**（方案A）：一旦某个过渡把 WS_POPUP 也剥掉，窗口就变成
     //   裸 WS_OVERLAPPED 标准窗，shell 恢复时会自动补 CAPTION。popup 永远不是标准窗。
     LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
-    const LONG_PTR kStdBits = WS_CAPTION | WS_THICKFRAME
+    const LONG_PTR kStdBits = WS_CAPTION
                             | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     const bool dirty = (style & kStdBits) != 0 || (style & WS_POPUP) == 0;
 
@@ -532,7 +643,7 @@ void Backdrop::ensureStyleGuard()
     // （等恢复路径的 normalizeAfterRestore + heal 再管）。
     if (IsIconic(hwnd)) return;
     // ① 直接看样式位：WS_CAPTION 被带回（用户机 shell 恢复路径）→ 完整剥除+强制重合成。
-    const LONG_PTR kStdBits = WS_CAPTION | WS_THICKFRAME
+    const LONG_PTR kStdBits = WS_CAPTION
                             | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     const LONG_PTR stNow = GetWindowLongPtr(hwnd, GWL_STYLE);
     const bool styleDirty = (stNow & kStdBits) != 0 || (stNow & WS_POPUP) == 0;
@@ -611,7 +722,7 @@ void Backdrop::cleanNonClientFrame()
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderNone, sizeof(borderNone));
     // 剥掉会被系统带回的 WS_CAPTION/WS_THICKFRAME（及必须配 CAPTION 的 SYSMENU/BOX），
     // 并强制保持 WS_POPUP；发现脏才 SetWindowPos(SWP_FRAMECHANGED) 重算非客户区。
-    const LONG_PTR kStdBits = WS_CAPTION | WS_THICKFRAME
+    const LONG_PTR kStdBits = WS_CAPTION
                             | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
     if ((style & kStdBits) || (style & WS_POPUP) == 0) {
@@ -826,19 +937,25 @@ void Backdrop::applyToWindow()
         return;
     }
 
-    // ---- 1) 样式：保持无边框，**不要补 WS_THICKFRAME** ----
-    // ⚠ 根因（2026-10-31 实测锁定）：带 WS_THICKFRAME 的窗口，DWM 会按"标准可缩放窗"
-    //    画一圈 1px 外沿描边（失焦=白、有焦=深色）。`DWMWA_BORDER_COLOR(34)` 在本系统
-    //    上 Get/Set 都返回 E_FAIL（probe2/probe3 实测），所以任何"设 COLOR_NONE 关描边"
-    //    的调用都静默失败，白框/黑框始终压在最外沿。而 DWM 合成层在 QML 之上，场景层
-    //    永远盖不住它。**唯一可靠解法就是让 DWM 不当它是标准窗** —— 即不加 WS_THICKFRAME。
-    //    缩放/最大化都不依赖它：缩放走 QML 手动 ResizeHandle（applyWindowGeometry），
-    //    最大化走 FramelessWindow::setNativeMaximized(ShowWindow)。v1.3 也是纯 WS_POPUP 无
-    //    THICKFRAME 的原生最大化，行为已验证。因此这里**不再 OR 进 WS_THICKFRAME**。
-    //
-    //   保留最小/最大化/系统菜单，但去掉"可缩放边框"语义；WS_CAPTION 依然绝不加（带
-    //   CAPTION 时 DWM 会画真标题栏并在最大化/全屏往返时残留）。实测（MUYUN_BD_SKIP=thick
-    //   等价态）左/右外沿 max 从 255(白) 降到 24/30（与内容同档），描边消失。
+    // ---- 0) 系统「透明效果」自动开启 ----
+    // 其他用户机器默认 EnableTransparency=0（DWM 所有模糊通道退化），只提示用户去改系统设置
+    // 不可靠。程序启用毛玻璃时自动写 HKCU 打开它（无需管理员权限）并广播主题变化让 DWM
+    // 立即重着色；写失败（只读注册表/组策略）时 glassTransparencyOff 仍为 true，QML 显示提示。
+    if (!systemTransparencyEnabled() && enableSystemTransparency()) {
+        emit glassTransparencyOffChanged();
+    }
+
+    // ---- 1) 样式：保留无边框，但**必须补回 WS_THICKFRAME** ----
+    // ⚠ 根因（2026-12-31 实测锁定）：纯 WS_POPUP（无 WS_THICKFRAME）的窗口请求
+    //    DWMWA_SYSTEMBACKDROP_TYPE=Acrylic 时，DWM 只给一层**均匀暗色**、不是模糊
+    //    （截图窗口区域是均匀 (62,62,63)，窗口外壁纸 (134,55,83) 的颜色透不进来）。
+    //    头注释里的 micatest 实测结论正是「纯 WS_POPUP 请求 backdrop 只给暗色，
+    //    补齐标准边框后模糊才真正生效」。
+    //    v1.4.0 曾为了去掉 1px 描边把 WS_THICKFRAME 剥掉（注释在 829-841 行），
+    //    代价就是亚克力退化成均匀暗色 → 不透明度拉到 0 也看不到底层。
+    //    现在补回 WS_THICKFRAME（同时保留 WS_POPUP 防止 shell 恢复时补回 WS_CAPTION），
+    //    描边改用 DWMWA_BORDER_COLOR=COLOR_NONE 关（本机 Set 返回 0 成功）。
+    //    WS_CAPTION 依然绝不加（带 CAPTION 时 DWM 会画真标题栏并在最大化/全屏往返残留）。
     //
     // ⚠ 门闩必须先上：下面的 SetWindowPos(SWP_FRAMECHANGED) 会同步发一次 WM_NCCALCSIZE，
     //    此时若 m_applied 还是 false，过滤器会让 DefWindowProc 按"有边框"算客户区。
@@ -881,7 +998,7 @@ void Backdrop::applyToWindow()
     //   WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX 必须配 WS_CAPTION（Win32 文档），当前"有
     //   SYSMENU/BOX 而无 CAPTION"是非法组合，也可能诱使系统补 CAPTION，所以一并剥掉。
     //   最小化/最大化/任务栏恢复走应用自己的按钮 + ShowWindow，不依赖这三个位。
-    style = (style & ~(WS_CAPTION | WS_THICKFRAME
+    style = (style & ~(WS_CAPTION
                        | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
     SetWindowLongPtr(hwnd, GWL_STYLE, style);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
@@ -911,10 +1028,15 @@ void Backdrop::applyToWindow()
         : DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner,
                                 sizeof(corner));
 
-    // ---- 4) 亚克力背景 ----
-    int type = kBackdropAcrylic;
-    const HRESULT hrBackdrop = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type,
-                                                     sizeof(type));
+    // ---- 4) 亚克力背景：走旧式 SetWindowCompositionAttribute 通道 ----
+    // ⚠ 不用 DWMWA_SYSTEMBACKDROP_TYPE(38)：实测（2027-01-01）纯 WS_POPUP 请求它只给均匀
+    //   暗色不模糊；补 WS_THICKFRAME 才模糊，但 DWM 会给带 THICKFRAME 的窗口画 1px 描边
+    //   （白边回归，DWMWA_BORDER_COLOR 设了无效）。旧通道 + 纯 WS_POPUP 在系统透明效果开启
+    //   时真模糊且没有描边（t24 实测）。系统透明效果关闭时它也退化（tr=0 整块黑）。
+    //   GradientColor=0：不染色，纯模糊（窗口底色由 QML 的 glassBaseColor 渐变提供）。
+    int type = 0;   // 先把 DWM backdrop 归零，避免与旧通道叠出双重效果
+    DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type));
+    const bool accentOk = setAccentAcrylic(hwnd, 0);
 
     // ---- 5) 不画窗口描边：带 WS_THICKFRAME 的窗口 DWM 会给一圈 1px 边框（浅色 = 白框），
     //         窗口化态在浅色壁纸下特别碍眼；DWMWA_COLOR_NONE 关掉它（Win11 22000+）
@@ -940,9 +1062,9 @@ void Backdrop::applyToWindow()
         auto *qw = qobject_cast<QQuickWindow *>(m_window);
         const int colorA = qw ? qw->color().alpha() : -1;
         const int api = qw ? static_cast<int>(qw->rendererInterface()->graphicsApi()) : -1;
-        qInfo("[bd] glass on hwnd=%p dark=%d backdrop=%ld corner=%ld extent=%ld darkmode=%ld"
+        qInfo("[bd] glass on hwnd=%p dark=%d accent=%d corner=%ld extent=%ld darkmode=%ld"
               " border=%ld alpha=%d colorA=%d api=%d",
-              hwnd, m_dark ? 1 : 0, static_cast<long>(hrBackdrop), static_cast<long>(hrCorner),
+              hwnd, m_dark ? 1 : 0, accentOk ? 1 : 0, static_cast<long>(hrCorner),
               static_cast<long>(hrExtent), static_cast<long>(hrDark),
               static_cast<long>(hrBorder),
               m_window->format().alphaBufferSize(), colorA, api);
@@ -1034,7 +1156,8 @@ void Backdrop::resetWindowStyles()
     if (!m_window || !m_window->isVisible()) return;
     HWND hwnd = hwndWithoutCreating(m_window);
     if (!hwnd) return;
-    // 去掉 backdrop + 边框扩展，样式回到 Qt 的无边框窗（WS_POPUP 家族）
+    // 去掉 backdrop + 边框扩展 + 旧式 accent，样式回到 Qt 的无边框窗（WS_POPUP 家族）
+    clearAccent(hwnd);
     int type = 0;                                   // DWMSBT_NONE
     DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type));
     DWORD borderDefault = 0xFFFFFFFF;               // DWMWA_COLOR_DEFAULT：恢复系统描边
@@ -1075,7 +1198,7 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
     // 开销可忽略。剥掉后不会再带这些位，重画触发的下一轮消息不会再次命中 → 不会死循环。
     {
         const LONG_PTR curStyle = GetWindowLongPtr(hwnd, GWL_STYLE);
-        const LONG_PTR kStdBits = WS_CAPTION | WS_THICKFRAME
+        const LONG_PTR kStdBits = WS_CAPTION
                                 | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         // ⚠ 也抓"WS_POPUP 被剥掉"：那一步是窗口变成裸标准窗的前兆，等 CAPTION 被补回来
         //   再抓就晚了（标题栏已画）。发现 POPUP 丢失就当场剥干净并补回 POPUP（方案A）。
@@ -1100,7 +1223,9 @@ bool Backdrop::nativeEventFilter(const QByteArray &eventType, void *message, qin
     //    变成裸 WS_OVERLAPPED 标准窗，shell 恢复就会自动补回 CAPTION → 补回 POPUP 才安全。
     if (m->message == WM_STYLECHANGING && m->lParam) {
         auto *ss = reinterpret_cast<STYLESTRUCT *>(m->lParam);
-        ss->styleNew = (ss->styleNew & ~static_cast<DWORD>(WS_CAPTION | WS_THICKFRAME
+        // 旧 accent 通道不依赖 WS_THICKFRAME；样式守护只剥 WS_CAPTION/SYSMENU/BOX
+        // 并强制 WS_POPUP（保留纯 popup，不让 DWM 当标准窗画描边）。
+        ss->styleNew = (ss->styleNew & ~static_cast<DWORD>(WS_CAPTION
                         | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP;
     }
     // ---- 激活状态切换：DWM 会把"非活动窗口描边"画回来 ----

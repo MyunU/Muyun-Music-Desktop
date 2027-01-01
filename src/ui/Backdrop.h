@@ -33,6 +33,10 @@ class Backdrop : public QObject, public QAbstractNativeEventFilter
     Q_OBJECT
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY enabledChanged)
     Q_PROPERTY(bool available READ available CONSTANT)
+    /// 系统「透明效果」开关关闭时为 true（毛玻璃开关仍可点，但 DWM 不会做模糊；QML 显示提示）。
+    /// 程序启用毛玻璃时会自动把该开关打开（见 applyToWindow 里的 enableSystemTransparency），
+    /// 所以这个值通常只在"写注册表失败"时仍为 true。
+    Q_PROPERTY(bool glassTransparencyOff READ glassTransparencyOff NOTIFY glassTransparencyOffChanged)
 
 public:
     explicit Backdrop(QObject *parent = nullptr);
@@ -50,6 +54,9 @@ public:
     /// 当前系统是否支持 DWM 亚克力（Win11 22H2+）
     bool available() const;
 
+    /// 系统「透明效果」开关是否关闭（关闭时 Acrylic 退化为纯色，不模糊）
+    bool glassTransparencyOff() const;
+
     /// 跟随主题深浅色（影响系统绘制的阴影/圆角取色）
     Q_INVOKABLE void setDark(bool dark);
 
@@ -66,6 +73,7 @@ public:
 
 signals:
     void enabledChanged();
+    void glassTransparencyOffChanged();
 
 private:
     void applyToWindow();          ///< 按 m_enabled 实际改 HWND
