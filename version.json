@@ -2,7 +2,7 @@
   "_comment": "更新提示用的版本清单。发布版：改 version/notes 与下面两个 url，并把同版本号的安装包传到 Releases。版本号规则：修 bug 末位 +1、加功能中间 +1、项目大改动首位 +1。",
   "version": "2.1.2",
   "pubDate": "2027-01-01",
-  "notes": "2.1.2 更新\n· 修复：毛玻璃（亚克力）开启后不透明度拉到 0 仍看不到底层，现在能正常透出模糊背景（程序启用毛玻璃时也会自动开启系统「透明效果」，其它设备上开箱可用）\n· 修复：启动程序、任务栏/托盘恢复主窗口时自动打开播放界面的问题\n· 修复：网易云音乐搜索无结果",
+  "notes": "2.1.2 更新\n· 修复：毛玻璃（亚克力）开启后不透明度拉到 0 仍看不到底层，现在能正常透出模糊背景\n· 修复：启动程序、任务栏/托盘恢复主窗口时自动打开播放界面的问题\n· 修复：网易云音乐搜索无结果",
   "pageUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/tag/v2.1.2",
   "downloadUrl": "https://github.com/MyunU/Muyun-Music-Desktop/releases/download/v2.1.2/MuyunMusic-2.1.2.exe"
 }
